@@ -20,9 +20,12 @@
 **Dsh 鸿蒙版** —— 一个 HarmonyOS（ArkTS + ArkWeb）的 **WebView 多站点壳应用**，
 把多个自建 Web 系统装进一个 App 里，快速切换、自动登录、并为折叠屏做了适配。
 
-> 当前版本：**v1.1.10** · `versionCode 1001010`
+> 当前版本：**v1.1.24** · `versionCode 1001024`
 > 本仓库**只发布未签名包**（用 hokit 安装）。**不预置任何站点** —— 首次打开是空的，
 > 请自行添加，或用内置的 WebDAV 备份恢复。
+>
+> **下载安装包** → [Releases](https://github.com/yushengblog/Dsh-Web_hap/releases)
+> （每个版本的 `.hap` 作为附件发布，用 HOKIT 安装）
 
 ---
 
@@ -46,38 +49,25 @@
 - 地址配了账号密码时，进入登录页会**自动填入并提交**（进入后 1.5s / 3.5s 各尝试一次）
 - 凭据只存在**手机本地 preferences**，不写进源码、不写进安装包
 
-### 内置文件查看器（本项目特有）
-DSH 网页版自带的文件查看器在 HarmonyOS 的 **ArkWeb** 环境里打不开（原因见「已知限制」），
-本 App 因此**自带一个**。按文件类型分三类处理：
+### 语音输入（v1.1.24 新增）
+网页里的语音按钮需要麦克风权限。本 App 已完整打通三处，装好即可直接用：
 
-| 文件类型 | 处理 |
-|---|---|
-| **图片**（png / jpg / jpeg / gif / webp / bmp / ico / avif / tiff / heic） | 本查看器渲染，**支持缩放** |
-| **其它二进制**（pdf / zip / 视频 / office / 字体…） | **完全不接管**，交还官方查看器 |
-| **文本 / Markdown** | 本查看器渲染 |
+1. `module.json5` 声明 `ohos.permission.MICROPHONE`（`user_grant`）
+2. 首次触发时弹系统授权框，用户点「允许」后记住（见 `ensureMicPermission`）
+3. Web 的 `onPermissionRequest` 对 `AUDIO_CAPTURE` 调 `grant()`
 
-- 点文件树里的文件，或从**聊天上下文**、**变更审查**里打开文件 → 本 App **自动接管**
-- 文本：点击时**立刻预取**内容，错误一出现即渲染（基本无感）
-- **Markdown 渲染**：`.md / .markdown` 默认按 Markdown 渲染（标题 / 粗体 / 斜体 / 删除线 /
-  行内代码 / 代码块 / 有序无序列表 / 引用块 / 分隔线 / 表格 / 链接 / 图片），
-  其余文件默认纯文本；工具条上可随时切换（按钮文字即当前状态，一眼可见）
-- 仿网页版排版：等宽字体、绝对路径条、`自动换行 / 取消换行`、`重新读取`、`关闭`；
-  长文件底部有 `加载更多`
-- 自动跟随深色主题
-- 显示后**自动关掉网页版那个报错页签**，页签栏不会堆积
-- 关闭方式：**左边缘右滑** / **系统返回键**
+只放行**麦克风**；网页若申请摄像头 / 传感器 / MIDI 一律 `deny()`。
 
-#### 图片查看器（带缩放）
-官方查看器**能显示但没法放大**，所以图片由本 App 接管，补上这个短板：
+### 文件预览：交给官方（v1.1.24 起）
+本 App 早期**自带过一个文件查看器**（文本 / Markdown / 带缩放的图片查看器），
+起因是 DSH 网页版的文件查看器在 ArkWeb 里提示「文件资源服务不可用」。
+官方后来补齐了 Office / 图片 / PDF 预览能力，自建那套已**全部删除**：
 
-- **双指缩放**（pinch）
-- **双击**在「适应屏幕 ↔ 2.5 倍」之间切换
-- 工具条：`－` / `＋` / `适应屏幕` / `原始大小` / `关闭`
-- 放大后可直接拖动平移（原生滚动）
-- 深色模式自适应
-
-> 图片字节走 DSH 自己的接口 `GET /api/file?path=<绝对路径 urlencode>`，
-> 直接当 `<img src>` 用，不需要自己拼 base64。
+- 删除内容：文本与 Markdown 渲染器、图片缩放查看器、Office/PDF 下载后交系统应用打开、
+  以及配套的「打开方式」面板（缓存清理 / 大文件阈值）与上下文图片点击拦截
+- 代码量：`Index.ets` 由 4020 行 → 3045 行；安装包由 778,567 → 697,548 字节
+- 完整旧版存在 git 标签 **`archive-bundled-viewer-20261205`**，随时可回滚：
+  `git checkout archive-bundled-viewer-20261205`
 
 ### 回车键 = 换行
 系统软键盘的回车键声明为 **「换行」**（`enterKeyType: NEWLINE`），
@@ -118,7 +108,7 @@ DSH 网页版自带的文件查看器在 HarmonyOS 的 **ArkWeb** 环境里打�
 - 明暗**跟随 DSH 主题**（由网页上报一个布尔值 `setDark`），系统状态栏图标颜色同步切换
 
 ### 返回键
-按优先级依次：**关文件查看器 → 关网页弹窗 → 收右侧栏（仅折叠态）→ 两段式退出**。
+按优先级依次：**关网页弹窗 → 收右侧栏（仅折叠态）→ 两段式退出**。
 
 ---
 
@@ -139,7 +129,7 @@ hvigorw assembleHap --no-daemon
 用 `skip-worktree` 藏签名配置。**装机**：用 **HOKIT** 装未签名包
 （`hdc install` 会报 `no signature file`，这是预期，不要为此补签名）。详见文首【打包铁律】。
 
-> ⚠️ **改注入脚本后请务必先做语法检查**：`injectFileFix()` 等函数里的注入 JS 是
+> ⚠️ **改注入脚本后请务必先做语法检查**：`injectAll()` 等函数里的注入 JS 是
 > 以 ArkTS 字符串拼接的，**编译器不校验其内容** —— JS 语法错了照样编译通过，
 > 到设备上才整段脚本解析失败、功能全废。做法见「项目结构」下方的说明。
 
@@ -162,7 +152,7 @@ entry/src/main/
 - WebDAV 客户端（`MKCOL` 用 `@kit.RemoteCommunicationKit` 的 `rcp`，
   因为 `http.RequestMethod` 是封闭枚举、不含 `MKCOL`；`PUT`/`GET`/`DELETE` 仍走 `http` 以保留进度事件）
 - 网页增强注入 `injectAll()`（自动登录、状态上报、侧栏插入等）
-- **内置文件查看器** `injectFileFix()`（含 Markdown 渲染与图片缩放）
+- **语音输入权限**：`ensureMicPermission()` + `handleWebPermission()`（ArkWeb `onPermissionRequest`）
 - **回车=换行**：常量 `ENTER_AS_NEWLINE_JS` + `.javaScriptOnDocumentStart(...)`
 - **软键盘回车键声明**：`.onInterceptKeyboardAttach(...)` + `inputMethod.EnterKeyType.NEWLINE`
   （`inputMethod` 来自 `@kit.IMEKit`）
@@ -182,7 +172,11 @@ entry/src/main/
 
 ## 已知限制
 
-### 网页版文件查看器在 ArkWeb 里不可用（本 App 已自行绕过）
+### 网页版文件查看器在 ArkWeb 里不可用（历史记录）
+> **v1.1.24 起本 App 不再自行绕过**，此节仅作为根因记录保留。旧版曾用
+> 「同源直调 `POST /api/workspaceFiles/read` 自行渲染」绕开它，
+> 该实现已整体删除，完整代码见 git 标签 `archive-bundled-viewer-20261205`。
+
 DSH 的 `file` 资源提供方是**依赖注入式**注册：
 「浏览器导出向 `ctx.resources` 注册 `file` 提供方，要求 `resources`、`remote`、
 `remote.workspaceFiles` 三者在场」——**缺一个就根本不注册**，
@@ -193,8 +187,6 @@ DSH 的 `file` 资源提供方是**依赖注入式**注册：
 - 同一台手机用 Edge（Chromium）打开同一地址**完全正常** → 属引擎环境差异
 - 已逐条实测排除：文件不存在、注入脚本、JS 报错、窄屏、缺新 Web API、UA 平台判断、
   插件未加载、Web 组件属性（9 处）、资源机制整体故障
-- **本 App 的解法**：不依赖它，改为同源直调 `POST /api/workspaceFiles/read`
-  （图片用 `GET /api/file?path=`）并自行渲染（即上面的「内置文件查看器」）
 
 ### 「点按发送 + 长按换行」在 WebView 里无法实现
 输入法对**点按**与**长按**发给网页的是**完全相同的普通回车事件** ——
@@ -209,8 +201,6 @@ DSH 的 `file` 资源提供方是**依赖注入式**注册：
   因此排序统一用「上移 / 下移」按钮
 - 网页里的某些引导弹窗无法自动关闭（依赖对方 DOM），需要手动点一次
 - 自动登录依赖登录页的 DOM 结构，若目标站点改版可能需要调整注入脚本
-- **内置文件查看器**同理：它读的是 DSH 的页面 DOM（会话标识取自 `[data-sidebar-right-session]`，
-  出错页签靠 `data-dockkit-content` 定位），DSH 前端大改后可能需要同步调整
 - WebDAV 走 **HTTP Basic** 认证；若服务端只允许 Digest / NTLM 则无法使用
 
 ---
@@ -219,6 +209,9 @@ DSH 的 `file` 资源提供方是**依赖注入式**注册：
 
 | 版本 | 主要变更 |
 |---|---|
+| v1.1.24 | **新增语音输入权限**（麦克风声明 + 运行时授权 + ArkWeb 放行）；**删除自建文件查看器全套**（文本/Markdown/图片缩放/打开方式/图片拦截） |
+| v1.1.23 | 修输入法反复弹出收起（新增 `AUTO_DISMISS_KEYBOARD` 开关，默认关） |
+| v1.1.22 | 相对路径兜底（`rbMeta` 反查绝对路径） |
 | v1.1.10 | 移除无效的「跨地址 localStorage 同步」；保留回车=换行、图片缩放、Markdown |
 | v1.1.9 | **回车 = 换行**：文档开始阶段注入拦截，把回车从"发送"改成插入换行 |
 | v1.1.8 | 软键盘回车键声明由 `SEND` 改为 `NEWLINE`（按键标签实测变为「换行」） |

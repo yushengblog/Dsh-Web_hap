@@ -1,19 +1,17 @@
 import { webview } from '@kit.ArkWeb';
 import { http } from '@kit.NetworkKit';
 import { preferences } from '@kit.ArkData';
-import { common, bundleManager, wantConstant, Want } from '@kit.AbilityKit';
+import { common, bundleManager } from '@kit.AbilityKit';
 import { window, promptAction } from '@kit.ArkUI';
-import { picker, fileIo, fileUri } from '@kit.CoreFileKit';
+import { picker } from '@kit.CoreFileKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { inputMethod } from '@kit.IMEKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
+import { abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
 
 const DOMAIN: number = 0x0000;
-
-// 大文件提醒阈值（MB），0 = 不提醒
-const KEY_OPEN_THRESHOLD: string = 'open_threshold';
 
 // 阶段：0 = 选站点，1 = 连接中，2 = 显示网页
 const PHASE_PICKER: number = 0;
@@ -33,7 +31,7 @@ const INJECT_ENABLED: boolean = true;
 const AUTO_DISMISS_KEYBOARD: boolean = false;
 
 const EMPTY_URL: string = 'about:blank';
-const BUILD_TAG: string = '构建 v1.1.23'
+const BUILD_TAG: string = '构建 v1.1.24'
 
 // ── WebDAV 站点备份 ────────────────────────────────────────────────
 // 备份目录固定为 <WebDAV 根>/DSH/Dsh_zhandian（首次备份时自动 MKCOL 创建）。
@@ -49,25 +47,6 @@ const BUILD_TAG: string = '构建 v1.1.23'
 //   **不 preventDefault** —— 让 contenteditable 的默认行为插入换行。
 // 发送改用界面上的发送按钮（蓝色圆形）。
 // 注：带 Shift/Ctrl/Alt/Meta 的回车不拦（原本就不发送，走原生换行即可）。
-// ── 上下文里的图片：点击就拦下来，官方那个**根本不打开** ──────────────
-// 用户要求：会话里的图片点开就用本 App 的查看器，不要官方那个（原来两个都开、
-//   或者官方先开我再关，会有闪烁也不可靠）。
-// ⚠️ 拦截**必须在文档开始注册**才抢得过 DSH 的点击处理器 ——
-//   而渲染函数在晚注入的查看器里，所以这里只"拦 + 记 + 发事件"，
-//   由查看器接事件渲染（同时把路径留在 __dshImgWant 上做兜底）。
-// 只拦会话区的内联图；右侧栏里的预览走另一条路（那是由页签渲染的，见 activeImagePath）。
-const CONTEXT_IMG_JS: string = '(function(){try{'
-  + 'document.addEventListener("click",function(e){try{'
-  + 'var t=e.target;if(!t||t.tagName!=="IMG")return;'
-  + 'if(t.closest&&t.closest("[data-dockkit-content]"))return;'
-  + 'var s=t.getAttribute("src")||"";'
-  + 'var m=s.match(/[?&]path=([^&]+)/);if(!m)return;'
-  + 'var p;try{p=decodeURIComponent(m[1]);}catch(x){return;}'
-  + 'if(!/[.](png|jpe?g|jpe|gif|webp|bmp|ico|avif|tiff?|heic|heif)$/i.test(p))return;'
-  + 'e.preventDefault();e.stopImmediatePropagation();'
-  + 'window.__dshImgWant=p;'
-  + 'try{window.dispatchEvent(new CustomEvent("dsh-img-want",{detail:p}));}catch(x){}'
-  + '}catch(x){}},true);}catch(e){}})()';
 
 const ENTER_AS_NEWLINE_JS: string = '(function(){try{'
   + 'window.addEventListener("keydown",function(e){try{'
@@ -125,16 +104,7 @@ interface ShellBridge {
   getSafeBottom: () => number;
   log: (m: string) => void;
   openSites: () => void;
-  // 打开「打开方式」面板（缓存占用 / 清空 / 阈值）
-  openWithPanel: () => void;
-  // 下载并用系统应用打开（office/pdf）
-  openFileBegin: (json: string) => void;
-  openFileChunk: (b64: string) => void;
-  openFileEnd: (mime: string) => void;
-  getThreshold: () => string;
   setOverlay: (v: number) => void;
-  // 自建文件查看器的开合状态（返回键/侧滑据此先关它）
-  setFileFix: (v: number) => void;
   setDialog: (v: number) => void;
   getCurLabel: () => string;
   openSwitcher: () => void;
@@ -213,21 +183,6 @@ struct Index {
   // ── 诊断用（排查"手机端文件查看器打不开"）──
   // webConsoleErr：网页控制台里的报错，直接显示在界面上，便于真机取证（不用连电脑）
   @State webConsoleErr: string = '';
-  // 自建文件查看器是否开着
-  @State fileFixOpen: boolean = false;
-  // 大文件提醒阈值（MB），0 = 不提醒
-  @State threshold: number = 200;
-  // 阈值输入弹窗（用 ArkUI 的 CustomDialog，才能接受**任意输入**，不是只能从预设里挑）
-  thDlg: CustomDialogController = new CustomDialogController({
-    builder: ThresholdDialog({
-      cur: this.threshold,
-      onSave: (v: number): void => {
-        this.setThreshold(v);
-      }
-    }),
-    autoCancel: true,
-    alignment: DialogAlignment.Center
-  });
   // 从安装包读出的版本号（形如 v1.0.12 (1000012)）——用于让用户核对装的是哪一版
   @State verText: string = BUILD_TAG;
   // 网页增强总开关：置 false 可完全停掉所有注入，用来判断"是不是我的注入引起的"
@@ -1381,965 +1336,92 @@ struct Index {
     }, 250);
   }
 
-  // ── 自建文件查看器（纯文本 + Markdown 渲染）──────────────────────
-  // 背景：手机端 DSH 的文件查看器对 dsh-resource://file/… 一律显示
-  //   "文件资源服务不可用"（DSH 客户端的 file 资源提供方在本 App 的 ArkWeb 里没注册）。
-  // 方案：不依赖那个提供方，改用**同源 fetch** 直调 /api/workspaceFiles/read 取内容自行渲染。
-  //
-  // ★触发方式：**由"错误状态本身"触发**，不认入口
-  //   （文件树 / 聊天提及 / 变更审查「打开文件」都会走 file 地址、都会报错，
-  //     但只有文件树那行有 [data-files-entry] 属性 —— 旧实现只监听它，别的入口就"点了没反应"）。
-  //
-  // ★路径确定：**收集全部候选，逐个试 read，取第一个成功的**
-  //   （报错态下文件页签的 [data-path-label] 可能是空的，只取"最后一个"会取到空）。
-  //   候选：① 所有 [data-path-label] 里像路径的值 ② [data-textpreview-url] 里 URL 编码的路径
-  //         ③ 文件树点击记录 ④ 页签标题里的文件名。全失败时弹诊断浮层列出看到的东西。
-  //
-  // 会话标识来源：读 DOM（[data-sidebar-right-session] / [data-conversation-session]）。
-  //   ★钩 window.fetch/XHR 嗅探实测**捕获数为 0** —— 客户端在模块加载时就缓存了原始引用。
-  //
-  // 接口契约（实测）：
-  //   POST /api/workspaceFiles/read
-  //   {"type":"client-request","rpcId":"…","method":"workspaceFiles/read",
-  //    "payload":{"args":{"workspaceFileScopeId":"session-…","path":"相对或绝对路径",
-  //                       "range":{"offset":1,"limit":2000}}}}
-  //   → {"result":{"ok":true,"value":{absolutePath,bytes,offset,lines,eof,text}}}
-  //   ⚠️ offset 是**行号且最小为 1**（传 0 返回 bad-request）。
-  //
-  // ★Markdown 查看（本次新增）：
-  //   .md / .markdown 默认按 **Markdown 渲染**，其余文件默认纯文本；
-  //   工具条上可随时切换（按钮文字就是当前状态，一眼看得出 —— 只靠颜色深浅用户看不出，踩过）。
-  //   渲染器是**自己写的轻量实现**，不依赖任何 CDN / 外部库
-  //   （本 App 面向内网自建系统，可能上不了外网）。
-  //   支持：标题 / 粗体 / 斜体 / 删除线 / 行内代码 / 代码块 / 有序无序列表 /
-  //         引用块 / 分隔线 / 表格 / 链接 / 图片。
-  //   · 相对路径的图片不渲染（会 404），只显示替代文字与路径
-  //   · 链接**不跳转**（点击被拦下）—— 否则 WebView 会离开 DSH 页面，用户就"回不来"了
-  //
-  // 其他历次反馈对应的改动：
-  //   · 打开后自动关掉原版那个报错页签（★用"从错误元素往上爬 data-dockkit-content → 点
-  //     data-dockkit-tab-close"精确命中，与标题无关；别用 [aria-selected=true]，它会匹配到
-  //     会话行等无关元素而认错目标）
-  //   · 等得太久 → 文件树点击时立刻预取（轮询 100ms）
-  //   · 侧滑关闭 → 左边缘起滑 + 系统返回键（经 setFileFix 上报开合状态）
-  //   · 关闭查看器时也再收一次报错页签，并延迟 350ms 重试
-  // ── 下载并用**系统应用**打开 office / pdf ──────────────────────────
-  // 为什么必须走系统应用：真机实测 DSH 自带的 docx/xlsx/pptx/pdf 渲染器
-  //   在 ArkWeb 里起不来（报「预览器 xxx 不可用」，注意**不是**"文件资源服务不可用"），
-  //   所以"交还官方"对这几类是死路。
-  // 下载用 http + WebView 的 Cookie（同源，带凭据），避免把文件搬成 base64 过大。
-  // ── 交系统应用打开：缓存管理 + 大文件提醒阈值 ────────────────────
-  // 设计（用户定稿）：
-  //   · 缓存**不自动清理**，一直保留到用户手动清
-  //   · 只做"全部清理"，不列单个文件（文件本来就在电脑上有）
-  //   · 下载前若体积超过阈值先问一声；阈值**用户可任意输入**，0 = 不提醒
-  // 「打开方式」面板：缓存占用 / 清空缓存 / 大文件提醒阈值（用户定稿的形态）
-  async showOpenWithPanel(): Promise<void> {
-    const u = this.cacheUsage().split('|');
-    const sizeTxt = this.fmtSize(Number.parseInt(u[0], 10));
-    const cnt = u[1];
-    const th = this.getThreshold();
-    try {
-      const r = await promptAction.showActionMenu({
-        title: '打开方式',
-        buttons: [
-          { text: '缓存占用：' + sizeTxt + '（' + cnt + ' 个文件）', color: '#888888' },
-          { text: '清空缓存', color: '#d94848' },
-          { text: '大文件提醒阈值：' + (th === 0 ? '不提醒' : th + ' MB'), color: '#2f6fed' }
-        ]
-      });
-      if (r.index === 1) {
-        const ok = await promptAction.showDialog({
-          title: '清空缓存',
-          message: '将删除"用系统应用打开"留下的全部缓存文件（' + sizeTxt + '，' + cnt + ' 个）。文件本来就在电脑上，删了不影响。',
-          buttons: [
-            { text: '取消', color: '#666666' },
-            { text: '清空', color: '#d94848' }
-          ]
-        });
-        if (ok.index === 1) {
-          this.clearOpenWithCache();
-          promptAction.showToast({ message: '已清空' });
-        }
-      } else if (r.index === 2) {
-        this.thDlg.open();
-      }
-    } catch (e) {
-    }
-  }
-  openWithDir(): string {
-    const ctx = getContext(this) as common.UIAbilityContext;
-    return ctx.cacheDir + '/openwith';
-  }
+  // ── 自建文件查看器 / 打开方式：已于 v1.1.24 全部删除 ──────────
 
-  // 返回 "字节数|文件数"
-  cacheUsage(): string {
-    let bytes = 0;
-    let count = 0;
-    try {
-      const dir = this.openWithDir();
-      const names = fileIo.listFileSync(dir);
-      for (let i = 0; i < names.length; i++) {
-        try {
-          const st = fileIo.statSync(dir + '/' + names[i]);
-          bytes += st.size;
-          count++;
-        } catch (e) {
-        }
-      }
-    } catch (e) {
-    }
-    return bytes + '|' + count;
-  }
 
-  clearOpenWithCache(): void {
-    try {
-      const dir = this.openWithDir();
-      const names = fileIo.listFileSync(dir);
-      for (let i = 0; i < names.length; i++) {
-        try {
-          fileIo.unlinkSync(dir + '/' + names[i]);
-        } catch (e) {
-        }
-      }
-    } catch (e) {
-    }
-  }
+  // ── 语音输入：麦克风权限（v1.1.24 新增）──────────────────────────
+  // 用户反馈："装到手机上居然没有语音开放权限的功能"。
+  // 根因是两处都缺：module.json5 没声明 MICROPHONE，Web 也没有 onPermissionRequest 回调。
+  // 网页侧的语音按钮走 navigator.mediaDevices.getUserMedia({audio:true})：
+  //   · 应用没声明权限 → 系统直接拒绝，网页拿到 NotAllowedError，点了毫无反应
+  //   · 应用声明了但没让用户点"允许" → 运行时仍是 denied
+  //   · 前两步都过了、但 Web 不 grant → ArkWeb 回给网页的仍是拒绝
+  // 所以下面三个环节都要有。这里负责第 ② 步（动态申请）。
 
-  getThreshold(): number {
-    try {
-      if (this.store !== null) {
-        const v = this.store.getSync(KEY_OPEN_THRESHOLD, 200) as number;
-        if (v >= 0) {
-          return v;
-        }
-      }
-    } catch (e) {
-    }
-    return 200;
-  }
+  private micGranted: boolean = false;
+  private micRequesting: boolean = false;
 
-  setThreshold(n: number): void {
-    try {
-      if (this.store !== null) {
-        this.store.putSync(KEY_OPEN_THRESHOLD, n < 0 ? 0 : n);
-        this.store.flush();
-        this.threshold = n < 0 ? 0 : n;
-      }
-    } catch (e) {
-    }
-  }
-
-  // 人类可读的体积
-  fmtSize(b: number): string {
-    if (b >= 1073741824) {
-      return (b / 1073741824).toFixed(2) + ' GB';
-    }
-    if (b >= 1048576) {
-      return (b / 1048576).toFixed(1) + ' MB';
-    }
-    if (b >= 1024) {
-      return (b / 1024).toFixed(0) + ' KB';
-    }
-    return b + ' B';
-  }
-  // ── 交系统应用打开：网页下载 → 分块落盘 → startAbility ──────────────
-  // 为什么不让原生下载：实测原生 http 请求 /api/file 拿到 **HTTP 400**
-  //   （很可能是中间那层反代对非浏览器请求不友好）。
-  //   而**网页自己 fetch 同源 /api/file 是通的**（图片就是这么拿到的，已验证），
-  //   所以改为网页下载 → 按 2MB 分块 base64 交给原生 → 原生写盘 → 打开。
-  //   分块是为了不把几十 MB 的字符串一次性塞过 JS 桥。
-  owFd: number = -1;
-  owPath: string = '';
-
-  openFileBegin(json: string): void {
-    try {
-      const o = JSON.parse(json) as Record<string, string>;
-      const name = o.name || 'file';
-      const dir = this.openWithDir();
-      try {
-        fileIo.mkdirSync(dir);
-      } catch (e) {
-      }
-      const safe = name.replace(/[\\/:*?"<>|]/g, '_');
-      this.owPath = dir + '/' + safe;
-      this.owFd = fileIo.openSync(this.owPath,
-        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC).fd;
-    } catch (e) {
-      this.owFd = -1;
-    }
-  }
-
-  openFileChunk(b64: string): void {
-    if (this.owFd < 0) {
-      return;
+  // 确保麦克风权限已授予。已在授权态则立即返回 true；否则弹系统授权框。
+  async ensureMicPermission(): Promise<boolean> {
+    if (this.micGranted) {
+      return true;
     }
     try {
-      const helper = new util.Base64Helper();
-      const bytes: Uint8Array = helper.decodeSync(b64);
-      fileIo.writeSync(this.owFd, bytes.buffer as ArrayBuffer);
-    } catch (e) {
-    }
-  }
-
-  async openFileEnd(mime: string): Promise<void> {
-    if (this.owFd < 0) {
-      return;
-    }
-    try {
-      fileIo.closeSync(this.owFd);
-    } catch (e) {
-    }
-    this.owFd = -1;
-    try {
-      const uri = fileUri.getUriFromPath(this.owPath);
-      const want: Want = {
-        action: 'ohos.want.action.viewData',
-        uri: uri,
-        type: mime,
-        flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION
-      };
       const ctx = getContext(this) as common.UIAbilityContext;
-      await ctx.startAbility(want);
+      const atMgr = abilityAccessCtrl.createAtManager();
+      // 先查一次：用户之前已点过"允许"就不再弹框（避免每次点麦克风都弹）
+      const perms: Array<Permissions> = ['ohos.permission.MICROPHONE'];
+      const status = await atMgr.checkAccessToken(
+        ctx.applicationInfo.accessTokenId, 'ohos.permission.MICROPHONE');
+      if (status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+        this.micGranted = true;
+        this.addLog('麦克风权限：已授权');
+        return true;
+      }
+      // 未授权 → 弹系统授权框
+      this.micRequesting = true;
+      const result = await atMgr.requestPermissionsFromUser(ctx, perms);
+      this.micRequesting = false;
+      const ok = result.authResults.length > 0 && result.authResults[0] === 0;
+      this.micGranted = ok;
+      this.addLog('麦克风权限：' + (ok ? '用户已允许' : '用户拒绝'));
+      return ok;
     } catch (e) {
+      this.micRequesting = false;
       const err = e as BusinessError;
-      promptAction.showToast({ message: '无法用系统应用打开：' + (err && err.message ? err.message : '未知原因') });
+      this.addLog('麦克风权限申请失败：' + (err && err.message ? err.message : String(e)));
+      return false;
     }
   }
-  async openWithSystem(json: string): Promise<void> {
-    let url = '';
-    let name = 'file';
-    let mime = 'application/octet-stream';
+
+  // Web 侧的权限请求回调：只放行麦克风，其余一律拒绝。
+  // ★注意：这里必须同步决定 grant/deny。若用户在系统授权框里还没点，
+  //   网页会先收到一次拒绝 —— 所以我们在点麦克风之前就预申请（见上面的调用点）。
+  handleWebPermission(event: OnPermissionRequestEvent): void {
     try {
-      const o = JSON.parse(json) as Record<string, string>;
-      url = o.url;
-      name = o.name || name;
-      mime = o.mime || mime;
-    } catch (e) {
-      return;
-    }
-    if (!url) {
-      return;
-    }
-    try {
-      let cookie = '';
-      try {
-        cookie = await webview.WebCookieManager.getCookie(url);
-      } catch (e) {
-      }
-      const req = http.createHttp();
-      const resp = await req.request(url, {
-        method: http.RequestMethod.GET,
-        header: { 'Cookie': cookie },
-        expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: 15000,
-        readTimeout: 120000
-      });
-      req.destroy();
-      // 下载前先看体积：超过阈值就问一声（阈值可在「打开方式」里任意改，0 = 不提醒）
-      let size = 0;
-      try {
-        // ArkTS 不允许隐式 any：这里显式声明类型再取值
-        const hdrs: Record<string, string> = resp.header as Record<string, string>;
-        const cl: string = hdrs['content-length'];
-        if (cl !== undefined && cl !== null && cl.length > 0) {
-          size = Number.parseInt(cl, 10);
-          if (Number.isNaN(size)) {
-            size = 0;
-          }
-        }
-      } catch (e) {
-      }
-      const th = this.getThreshold();
-      if (th > 0 && size > th * 1048576) {
-        const ask = await promptAction.showDialog({
-          title: '这个文件比较大',
-          message: '大小约 ' + this.fmtSize(size) + '，超过你设的提醒阈值 ' + th + ' MB。确定要下载到手机缓存吗？',
-          buttons: [
-            { text: '取消', color: '#666666' },
-            { text: '下载', color: '#2f6fed' }
-          ]
-        });
-        if (ask.index !== 1) {
-          return;
-        }
-      }
-      if (resp.responseCode !== 200) {
-        promptAction.showToast({ message: '下载失败（HTTP ' + resp.responseCode + '）' });
+      if (!event || !event.request) {
         return;
       }
-      const buf = resp.result as ArrayBuffer;
-      const ctx = getContext(this) as common.UIAbilityContext;
-      const dir = ctx.cacheDir + '/openwith';
-      try {
-        fileIo.mkdirSync(dir);
-      } catch (e) {
+      const req = event.request;
+      const res = req.getAccessibleResource();
+      let audio = false;
+      for (let i = 0; i < res.length; i++) {
+        if (res[i] === ProtectedResourceType.AUDIO_CAPTURE) {
+          audio = true;
+          break;
+        }
       }
-      const safe = name.replace(/[\\\\/:*?"<>|]/g, '_');
-      const fp = dir + '/' + safe;
-      const file = fileIo.openSync(fp, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      fileIo.writeSync(file.fd, buf);
-      fileIo.closeSync(file);
-      const uri = fileUri.getUriFromPath(fp);
-      const want: Want = {
-        action: 'ohos.want.action.viewData',
-        uri: uri,
-        type: mime,
-        flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION
-      };
-      await ctx.startAbility(want);
+      if (!audio) {
+        // 摄像头 / 传感器 / MIDI：本项目用不到，直接拒绝（避免意外弹窗）
+        req.deny();
+        return;
+      }
+      if (this.micGranted) {
+        req.grant(res);
+        this.addLog('网页请求麦克风：已放行 ' + req.getOrigin());
+      } else {
+        // 系统层还没授权，放行也没用。拒绝并顺手把系统授权框弹出来，
+        // 用户点"允许"后再点一次语音按钮即可（下次进来就是已授权态）。
+        req.deny();
+        this.addLog('网页请求麦克风：系统未授权，先弹系统授权框');
+        this.ensureMicPermission();
+      }
     } catch (e) {
-      const err = e as BusinessError;
-      // 没有可打开的应用时系统会报错，这里给一句人话提示
-      promptAction.showToast({ message: '无法用系统应用打开：' + (err && err.message ? err.message : '未知原因') });
+      this.addLog('权限回调异常：' + String(e));
     }
-  }
-  injectFileFix(): void {
-    this.js('(function(){if(window.__dshFf){return;}window.__dshFf=1;'
-      // seenAbs：文件名 → 见过的绝对路径（内存表）。lastRoot：见过的根目录。
-      // 为什么需要它们见 absOf 里的说明（真机实测：点开文件约 300ms 后文件树就被 DSH 卸载了）。
-      // lastRel：**最近一次点击的"文件提及"里的完整路径**（形如 dsh-shell\shots\t9.jpeg）。
-      // 为什么必须有它（v1.1.22 真机实测踩到的）：页签标题只有**文件名**，
-      // 而 readBytes 对**纯文件名会直接失败**：
-      //     t9.jpeg              → Failed to fetch ✗
-      //     dsh-shell\shots\t9.jpeg → 正常回 absolutePath ✓
-      // 只有"点击那一刻"，DSH 的文件提及按钮上还留着完整路径，之后就被换成了页签标题。
-      + 'var timer=null,lastPath=null,lastUsed=null,prefetch=null,shown=false,errSig="",imgDone="",docDone="",seenAbs={},lastRoot=null,lastRel=null;'
-      + 'function getScope(){try{'
-      + 'var el=document.querySelector("[data-sidebar-right-session]")||document.querySelector("[data-conversation-session]");'
-      + 'if(el)return el.getAttribute("data-sidebar-right-session")||el.getAttribute("data-conversation-session");'
-      + '}catch(e){}return null;}'
-      + 'function base(p){var k=Math.max(p.lastIndexOf("/"),p.lastIndexOf("\\\\"));return k>=0?p.substring(k+1):p;}'
-      // 二进制/图片后缀：这些**不归本查看器管**，要留给官方查看器。
-      // 【踩过的坑】原来只要看到"不可用"就接管、完全不看类型，
-      //   结果图片被本查看器拦下（它只会渲染文本）→ 用户看不了图（反馈）。
-      + 'function isBin(p){return /[.](png|jpe?g|jpe|gif|webp|bmp|ico|tiff?|heic|heif|avif|svgz|mp4|mov|avi|mkv|webm|flv|wmv|mp3|wav|flac|aac|ogg|opus|m4a|zip|rar|7z|gz|tgz|bz2|xz|tar|apk|hap|app|exe|msi|dll|so|dylib|bin|dat|db|sqlite3?|pdf|docx?|xlsx?|pptx?|odt|ods|odp|ttf|otf|woff2?|eot|class|jar|wasm|pyc|iso|img|dmg|pkg|deb|rpm)$/i.test(String(p||""));}'
-+ 'function isImg(p){return /[.](png|jpe?g|jpe|gif|webp|bmp|ico|avif|tiff?|heic|heif)$/i.test(String(p||""));}'
-      // "其他二进制"（图片之外的二进制）：这些仍然**完全不接管**，交给官方查看器。
-      + 'function isOtherBin(p){return isBin(p)&&!isImg(p);}'
-      // 相对路径 → 绝对路径（/api/file 接口要求绝对路径）
-      + 'function absOf(p){if(!p)return null;p=String(p).replace(/\\//g,"\\\\");'
-      + 'if(/^[a-zA-Z]:\\\\/.test(p))return p;'
-      + 'if(p.charAt(0)==="\\\\\\\\")return p;'
-      // ⚠️ 相对路径的关键补救（真机实测踩到）：
-      //   手机上 [data-path-label] / [data-files-root] 都可能取不到 → absOf 返回 null
-      //   → 拼出 `/api/file?path=测试.docx`（只有文件名）→ DSH 返回 **HTTP 400**。
-      //   而**文件树的每一行带 data-files-path，它就是绝对路径**（电脑上实测形如
-      //   `D:\deepseek/browser-mcp/out/aa1.jpeg`）→ 按文件名反查即可。
-      // ★★v1.1.20 真机 CDP 时间线取到的**真正根因**（见 README 坑 100/101）：
-      //   点开文件后约 300ms，DSH 会把右侧栏从「文件」切到预览页签，
-      //   于是 [data-files-entry=file]、[data-files-root]、[data-path-label] **同时从 DOM 消失**。
-      //   本函数原来只在"现场查 DOM"→ 三者全落空 → 返回 null → 调用方退回相对路径 → HTTP 400。
-      //   修法：优先用**点击那一刻**就已经抓到的绝对路径（lastPath / seenAbs 内存表），
-      //   并把见过的根目录记住（lastRoot），不再只依赖现场 DOM。
-      + 'try{var __c=[lastPath,lastUsed];for(var __ci=0;__ci<__c.length;__ci++){var __cv=__c[__ci];'
-      + 'if(__cv&&/^[a-zA-Z]:[\\\\\\\\/]/.test(String(__cv))&&base(String(__cv))===base(p))return String(__cv);}}catch(e){}'
-      + 'try{if(seenAbs[base(p)])return seenAbs[base(p)];}catch(e){}'
-      + 'try{var __rows=document.querySelectorAll("[data-files-entry=file]");'
-      + 'for(var __ri=0;__ri<__rows.length;__ri++){var __fp=__rows[__ri].getAttribute("data-files-path");'
-      + 'if(__fp){try{seenAbs[base(__fp)]=__fp;}catch(e5){}}'
-      + 'if(__fp&&/^[a-zA-Z]:[\\\\\\\\/]/.test(__fp)&&base(__fp)===base(p))return __fp;}}catch(e){}'
-      + 'var root=null;'
-      + 'try{var r=document.querySelector("[data-files-root]");if(r)root=r.getAttribute("data-files-root");}catch(e){}'
-      + 'if(root)lastRoot=root;'
-      + 'if(!root){try{var l=document.querySelectorAll("[data-path-label]");'
-      + 'for(var i=0;i<l.length;i++){var tt=(l[i].innerText||"").trim();'
-      + 'if(/^[a-zA-Z]:\\\\/.test(tt)){var s=tt.substring(0,tt.lastIndexOf("\\\\"));if(s)root=s;}}}catch(e){}}'
-      + 'if(root)lastRoot=root;'
-      + 'if(!root)root=lastRoot;'
-      + 'if(!root)return null;'
-      + 'return String(root).replace(/[\\\\/]+$/,"")+"\\\\"+p;}'
-      // ── 图片查看器（带缩放 —— 官方那个不能放大，这里补上）──
-      // 字节直接用 DSH 自己的接口：<img src="/api/file?path=<绝对路径 urlencode>">
-      // （实测：200 / Content-Type: image/jpeg / 字节数与原文件一致）
-      // ★★v1.1.22：新增 rbMeta() —— 用 DSH 自己的 workspaceFiles/readBytes 反查**绝对路径**。
-      //   为什么需要它：对话里的文件提及是**相对路径**（如 `dsh-shell\shots\t9.jpeg`），
-      //   而 /api/file?path= 必须绝对路径；当用户从没开过文件树时，
-      //   [data-files-root]/[data-path-label]/文件树行 全都没有 → absOf() 返回 null
-      //   → <img src="/api/file?path=t9.jpeg"> → 加载失败（真机实测复现）。
-      //   真机实测确认的接口形状（§坑 118）：
-      //     POST /api/workspaceFiles/readBytes
-      //     信封 {type:"client-request",rpcId,method:"workspaceFiles/readBytes",
-      //           payload:{args:{workspaceFileScopeId,path,options}}}
-      //     ⚠️ 参数名是 options（不是 range）；分页是 options.range.{offset,length}（limit 会被忽略）
-      //     ⚠️ 返回是 multipart/form-data：bytes-0 是二进制，metadata 是 JSON 字符串
-      //     ✅ metadata.value 里有 absolutePath + bytes(总大小) + offset + eof
-      //   这里只要 1 个字节，纯粹为了换 absolutePath —— 拿到后仍走已验证的 /api/file 下载。
-      + 'function rbMeta(path,cb){try{'
-      + 'var sc=getScope();if(!sc){cb(null);return;}'
-      + 'var body=JSON.stringify({type:"client-request",rpcId:"ffb-"+Date.now()+"-"+Math.random().toString(36).slice(2),'
-      + 'method:"workspaceFiles/readBytes",'
-      + 'payload:{args:{workspaceFileScopeId:sc,path:path,options:{range:{offset:0,length:1}}}}});'
-      + 'fetch("/api/workspaceFiles/readBytes",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"include",body:body})'
-      + '.then(function(r){return r.formData();})'
-      + '.then(function(fd){var md=fd.get("metadata");var j=(typeof md==="string")?JSON.parse(md):null;'
-      + 'var v=j&&j.result&&j.result.value;'
-      + 'if(v&&v.absolutePath){try{seenAbs[base(path)]=v.absolutePath;}catch(e){}}'
-      + 'cb(v||null);})'
-      + '.catch(function(e){cb(null);});'
-      + '}catch(e){cb(null);}}'
-      // 绝对路径优先（/api/file 已验证、性能好）；拿不到才用 readBytes 反查
-      + 'function renderImage(path){'
-      + 'path=relOf(path);'
-      + 'var a=absOf(path);'
-      + 'if(a&&ISABS(a)){renderImageAt(path,a);return;}'
-      + 'rbMeta(path,function(v){renderImageAt(path,(v&&v.absolutePath)||a||path);});}'
-      + 'function renderImageAt(path,abs){'
-      + 'var old=document.getElementById("dsh-filefix");if(old&&old.parentNode)old.parentNode.removeChild(old);'
-      + 'var dk=dark();'
-      + 'var bg=dk?"#151517":"#ffffff",fg=dk?"#e6e6e9":"#1f1f1f",bd=dk?"#2e2e34":"#e5e5e5",'
-      + 'hb=dk?"#1b1b1c":"#f9fafb",sub=dk?"#a6a6ae":"#6b6b6b",bt=dk?"#26262b":"#f2f3f5";'
-      + 'var mono="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";'
-      + 'var w=document.createElement("div");w.id="dsh-filefix";'
-      + 'w.style.cssText="position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483000;background:"+bg+";color:"+fg+";display:flex;flex-direction:column;";'
-      + 'var bar=document.createElement("div");'
-      + 'bar.style.cssText="display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid "+bd+";background:"+hb+";flex:0 0 auto;flex-wrap:wrap;";'
-      + 'var pth=document.createElement("div");pth.textContent=abs;'
-      + 'pth.style.cssText="flex:1;min-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:"+sub+";font-family:"+mono+";";'
-      + 'function mkbtn(label,on){var b=document.createElement("button");b.textContent=label;'
-      + 'b.style.cssText="border:1px solid "+bd+";background:"+bt+";color:"+fg+";border-radius:7px;padding:5px 10px;font-size:12.5px;white-space:nowrap;";'
-      + 'b.onclick=on;return b;}'
-      + 'var body=document.createElement("div");'
-      + 'body.style.cssText="flex:1;overflow:auto;-webkit-overflow-scrolling:touch;display:flex;background:"+(dk?"#0e0e10":"#f1f2f4")+";";'
-      + 'var img=document.createElement("img");'
-      // margin:auto 让它小于容器时居中、大于容器时从左上开始且能完整滚动（display:flex 下必须这样）
-      + 'img.style.cssText="display:block;margin:auto;transform-origin:0 0;max-width:none;max-height:none;";'
-      + 'img.src="/api/file?path="+encodeURIComponent(abs);'
-      + 'body.appendChild(img);'
-      + 'var zoom=1,fit=1,nw=0,nh=0;'
-      + 'function apply(){img.style.width=(nw*zoom)+"px";img.style.height=(nh*zoom)+"px";}'
-      + 'function setZoom(z){zoom=Math.max(0.05,Math.min(20,z));apply();}'
-      + 'function fitTo(){fit=(nw&&nh&&body.clientWidth&&body.clientHeight)?Math.min(body.clientWidth/nw,body.clientHeight/nh):1;setZoom(fit);}'
-      + 'img.onload=function(){nw=img.naturalWidth||1;nh=img.naturalHeight||1;fitTo();};'
-      + 'img.onerror=function(){pth.textContent="（图片加载失败）"+abs;};'
-      // 双击：放大到 2.5 倍适应值 ↔ 还原适应
-      + 'var lastTap=0;'
-      + 'body.addEventListener("click",function(){var tt=Date.now();'
-      + 'if(tt-lastTap<320){setZoom(Math.abs(zoom-fit)<0.01?fit*2.5:fit);lastTap=0;}else{lastTap=tt;}});'
-      // 双指缩放
-      + 'function dist(ts){var dx=ts[0].clientX-ts[1].clientX,dy=ts[0].clientY-ts[1].clientY;return Math.sqrt(dx*dx+dy*dy);}'
-      + 'var pinch=null;'
-      + 'body.addEventListener("touchstart",function(e){if(e.touches.length===2){pinch={d:dist(e.touches),z:zoom};}},{passive:true});'
-      + 'body.addEventListener("touchmove",function(e){if(pinch&&e.touches.length===2){e.preventDefault();'
-      + 'if(pinch.d>0)setZoom(pinch.z*dist(e.touches)/pinch.d);}},{passive:false});'
-      + 'body.addEventListener("touchend",function(e){if(e.touches.length<2)pinch=null;},{passive:true});'
-      + 'bar.appendChild(pth);'
-      + 'bar.appendChild(mkbtn("－",function(){setZoom(zoom/1.25);}));'
-      + 'bar.appendChild(mkbtn("＋",function(){setZoom(zoom*1.25);}));'
-      + 'bar.appendChild(mkbtn("适应屏幕",fitTo));'
-      + 'bar.appendChild(mkbtn("原始大小",function(){setZoom(1);}));'
-      + 'bar.appendChild(mkbtn("关闭",close));'
-      + 'w.appendChild(bar);w.appendChild(body);'
-      + 'document.body.appendChild(w);'
-      + 'if(!shown){shown=true;try{window.dshShell.setFileFix(1);}catch(e){}}}'
-      // 从候选里挑一个"图片"路径
-      // 面板里"正在显示图片"的绝对路径 —— 用于**主动接管图片**。
-      // 起因：官方图片查看器能显示成功（没有报错），所以"按报错触发"根本轮不到我，
-      // 而官方那个**不能放大**。所以图片改为按"面板出现图片"触发。
-      // ── office / pdf：本查看器不渲染，交给**系统应用**打开 ─────────────
-      // 背景（真机实测）：DSH 的 docx/xlsx/pptx/pdf 渲染器在 ArkWeb 里起不来，
-      //   报的是「预览器 xxx 不可用」——注意这**不是**"文件资源服务不可用"，
-      //   说明**取字节那条路是通的，失败的是渲染器本身**。
-      //   所以"交还官方"对这几类是死路，只能由本 App 转交系统应用打开。
-      + 'function isDoc(p){return /[.](docx?|xlsx?|pptx?|odt|ods|odp|rtf|pdf)$/i.test(String(p||""));}'
-      // 类型判定**不依赖 errTabName()**（实测它会返回空 —— 正是 office 被误当文本铺出来的元凶）。
-      // 改为把能看到的线索全收集起来判一遍：页签标题、路径标签、点击记录。
-      // ★★v1.1.21：判据改成**只用"现场"线索**，彻底不再用 lastPath/lastUsed 这类历史值。
-      //   真机 A/B 实测（v1.1.19 vs v1.1.20 十项试验完全一致）证明：只要历史上开过一次 office，
-      //   历史值就会永远命中 → tick 每 400ms 都提前 return →
-      //   **对话里任何文件都打不开，只有走独立事件通道的图片还能用**（正是用户报的现象）。
-      + 'function liveCandidates(){var out=[],seen={};'
-      + 'function push(p){if(!p)return;p=String(p).trim();if(!p||seen[p])return;seen[p]=1;out.push(p);}'
-      + 'try{var tb=document.querySelectorAll("[data-dockkit-tab]");'
-      + 'for(var i=0;i<tb.length;i++){var nm=(tb[i].innerText||"").trim();if(nm)push(nm);}}catch(e){}'
-      + 'try{var l=document.querySelectorAll("[data-path-label]");'
-      + 'for(var j=0;j<l.length;j++){var t=(l[j].innerText||"").trim();if(t)push(t);}}catch(e){}'
-      + 'return out;}'
-      + 'function ISABS(p){return /^[a-zA-Z]:[\\\\\\\\/]/.test(String(p||""));}'
-      + 'function typeOf(){'
-      // ① 有"报错页签"时，它才是用户**刚点的那个文件**（errTabName 从"不可用"元素往上爬到页签）。
-      //    它不是 office 就直接返回 null —— 这样遗留的 office 页签再也挡不住文本文件。
-      + 'var et="";try{et=errTabName();}catch(e){}'
-      + 'if(et){if(isDoc(et))return et;return null;}'
-      // ② office 预览用的是另一套"不可用"面板，findErr/errTabName 都取不到，
-      //    所以这里看**现场页签/路径标签**里有没有 office。
-      + 'var c=liveCandidates();var first=null;'
-      + 'for(var k=0;k<c.length;k++){var s=c[k];if(!s)continue;'
-      + 'if(isDoc(s)){if(ISABS(s))return s;if(!first)first=s;}}return first;}'
-      // office/pdf 的占位页：文件名 + 类型 + 「用系统应用打开」
-      // ★v1.1.22：这里拆成"先解析绝对路径 → 再渲染"。
-      //   解析顺序：① 现场候选里同名且绝对的 ② absOf() ③ 都拿不到 → rbMeta() 用 readBytes 反查。
-      //   （对话里第一次打开、文件树里从没见过的 office 文件就靠第 ③ 条拿到绝对路径）
-      + 'function renderOpenWith(path){'
-      + 'path=relOf(path);'
-      + 'var abs=null;var want=base(path);'
-      + 'try{var cl=candidates();for(var ci=0;ci<cl.length;ci++){var cs=cl[ci];'
-      + 'if(cs&&ISABS(cs)&&base(cs)===want&&isDoc(cs)){abs=cs;break;}}}catch(e){}'
-      + 'if(!abs)abs=absOf(path);'
-      + 'if(abs&&ISABS(abs)){renderOpenWithAt(path,abs);return;}'
-      + 'rbMeta(path,function(v){renderOpenWithAt(path,(v&&v.absolutePath)||absOf(path)||abs||path);});}'
-      + 'function renderOpenWithAt(path,abs){'
-      + 'var old=document.getElementById("dsh-filefix");if(old&&old.parentNode)old.parentNode.removeChild(old);'
-      + 'var dk=dark();'
-      + 'var bg=dk?"#151517":"#ffffff",fg=dk?"#e6e6e9":"#1f1f1f",bd=dk?"#2e2e34":"#e5e5e5",'
-      + 'sub=dk?"#a6a6ae":"#6b6b6b",bt=dk?"#26262b":"#f2f3f5",ac=dk?"#4c8dff":"#2f6fed";'
-      // ★v1.1.21：绝对路径候选必须与"用户点的那个文件"**同名**。
-      //   否则 lastPath 里的旧文件会把新点的文件顶掉（真机复现：点 xlsx 弹出 docx）。
-      //   （v1.1.22 起这段解析已上移到 renderOpenWith 外壳里）
-      + 'var nm=base(abs);var ext=(nm.split(".").pop()||"").toUpperCase();'
-      + 'var w=document.createElement("div");w.id="dsh-filefix";'
-      + 'w.style.cssText="position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483000;background:"+bg+";color:"+fg+";display:flex;flex-direction:column;";'
-      + 'var bar=document.createElement("div");'
-      + 'bar.style.cssText="display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid "+bd+";flex:0 0 auto;flex-wrap:wrap;";'
-      + 'var pth=document.createElement("div");pth.textContent=abs;'
-      + 'pth.style.cssText="flex:1;min-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:"+sub+";";'
-      + 'var cb=document.createElement("button");cb.textContent="关闭";'
-      + 'cb.style.cssText="border:1px solid "+bd+";background:"+bt+";color:"+fg+";border-radius:7px;padding:5px 10px;font-size:12.5px;";'
-      + 'cb.onclick=close;bar.appendChild(pth);bar.appendChild(cb);'
-      + 'var body=document.createElement("div");'
-      + 'body.style.cssText="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;";'
-      + 'var ic=document.createElement("div");ic.textContent=ext;'
-      + 'ic.style.cssText="width:96px;height:96px;border-radius:14px;border:2px solid "+ac+";color:"+ac+";display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:700;";'
-      + 'var t1=document.createElement("div");t1.textContent=nm;t1.style.cssText="font-size:15px;font-weight:600;word-break:break-all;max-width:80%;";'
-      + 'var t2=document.createElement("div");t2.textContent="这种格式本查看器不渲染，交给手机上的应用打开";'
-      + 't2.style.cssText="font-size:12.5px;color:"+sub+";max-width:80%;line-height:1.6;";'
-      + 'var ob=document.createElement("button");ob.textContent="用系统应用打开";'
-      + 'ob.style.cssText="border:none;background:"+ac+";color:#fff;border-radius:10px;padding:12px 26px;font-size:15px;font-weight:600;";'
-      + 'function mimeOf(n){var e=(String(n).split(".").pop()||"").toLowerCase();'
-      + 'var m={doc:"application/msword",docx:"application/vnd.openxmlformats-officedocument.wordprocessingml.document",'
-      + 'xls:"application/vnd.ms-excel",xlsx:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",'
-      + 'ppt:"application/vnd.ms-powerpoint",pptx:"application/vnd.openxmlformats-officedocument.presentationml.presentation",'
-      + 'pdf:"application/pdf",odt:"application/vnd.oasis.opendocument.text",'
-      + 'ods:"application/vnd.oasis.opendocument.spreadsheet",odp:"application/vnd.oasis.opendocument.presentation",'
-      + 'rtf:"application/rtf"};return m[e]||"application/octet-stream";}'
-      + 'function b64of(blob){return new Promise(function(res,rej){var fr=new FileReader();'
-      + 'fr.onload=function(){var s=String(fr.result);res(s.substring(s.indexOf(",")+1));};'
-      + 'fr.onerror=rej;fr.readAsDataURL(blob);});}'
-      + 'function askBig(msg){return new Promise(function(res){'
-      + 'var m=document.createElement("div");'
-      + 'm.style.cssText="position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483600;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:24px;";'
-      + 'var c=document.createElement("div");'
-      + 'c.style.cssText="background:"+(dark()?"#1f1f22":"#fff")+";color:"+(dark()?"#e6e6e9":"#1f1f1f")+";border-radius:14px;padding:18px;max-width:340px;font-size:14px;line-height:1.6;";'
-      + 'c.textContent=msg;'
-      + 'var r=document.createElement("div");r.style.cssText="display:flex;gap:10px;justify-content:flex-end;margin-top:14px;";'
-      + 'function mk(t,v){var b=document.createElement("button");b.textContent=t;'
-      + 'b.style.cssText="border:none;border-radius:8px;padding:8px 16px;font-size:14px;background:"+(v?"#2f6fed":"rgba(0,0,0,0)")+";color:"+(v?"#fff":(dark()?"#aaa":"#666"))+";";'
-      + 'b.onclick=function(){document.body.removeChild(m);res(v);};return b;}'
-      + 'r.appendChild(mk("取消",0));r.appendChild(mk("下载",1));c.appendChild(r);m.appendChild(c);'
-      + 'document.body.appendChild(m);});}'
-      + 'ob.onclick=async function(){ob.textContent="正在下载…";ob.disabled=true;'
-      + 'try{'
-      + 'var url=location.origin+"/api/file?path="+encodeURIComponent(abs);'
-      + 'var r=await fetch(url,{credentials:"include"});'
-      + 'if(!r.ok){ob.textContent="下载失败 HTTP "+r.status+"  "+url;ob.disabled=false;return;}'
-      + 'var len=Number(r.headers.get("content-length")||0);'
-      + 'var th=Number(window.dshShell.getThreshold()||"200");'
-      + 'if(th>0&&len>th*1048576){'
-      + 'var go=await askBig("这个文件约 "+(len/1048576).toFixed(1)+" MB，超过你设的提醒阈值 "+th+" MB。确定要下载到手机缓存吗？");'
-      + 'if(!go){ob.textContent="用系统应用打开";ob.disabled=false;return;}}'
-      + 'var blob=await r.blob();'
-      + 'window.dshShell.openFileBegin(JSON.stringify({name:nm,mime:mimeOf(nm)}));'
-      + 'var CH=2*1024*1024,off=0;'
-      + 'while(off<blob.size){var part=blob.slice(off,Math.min(off+CH,blob.size));'
-      + 'window.dshShell.openFileChunk(await b64of(part));off+=CH;}'
-      + 'window.dshShell.openFileEnd(mimeOf(nm));'
-      + 'ob.textContent="已交给系统打开";'
-      + 'setTimeout(function(){ob.textContent="用系统应用打开";ob.disabled=false;},2000);'
-      + '}catch(e){ob.textContent="出错："+(e&&e.message?e.message:e);ob.disabled=false;}};'
-      + 'body.appendChild(ic);body.appendChild(t1);body.appendChild(t2);body.appendChild(ob);'
-      + 'w.appendChild(bar);w.appendChild(body);document.body.appendChild(w);'
-      + 'if(!shown){shown=true;try{window.dshShell.setFileFix(1);}catch(e){}}}'
-      // ★只认**右侧栏里**的图片 —— 聊天里内联的图片（消息缩略图）绝不能触发。
-      // 【踩过的坑】第一版优先匹配 src 含 /api/file?path= 的 <img>，
-      //   而**聊天内联图正是这种 src**，真正的预览反而是 blob:
-      //   → 展开一条含图的消息会莫名弹出查看器；关掉查看器后又会命中下一条内联图。
-      // 现在改为：① 只在 [data-dockkit-content]（右侧栏页签内容）里找
-      //           ② 排除小图（图标/头像，naturalWidth < 160）
-      //           ③ 优先 blob:（官方就是取字节造 blob），路径从页签标签取
-      + 'function activeImagePath(){try{'
-      + 'var panes=document.querySelectorAll("[data-dockkit-content]");'
-      + 'for(var pi=panes.length-1;pi>=0;pi--){var P=panes[pi];'
-      + 'var r0=P.getBoundingClientRect();if(!(r0.width>0&&r0.height>0))continue;'
-      + 'var ims=P.querySelectorAll("img");'
-      + 'for(var i=ims.length-1;i>=0;i--){var im=ims[i];'
-      + 'if((im.naturalWidth||0)<160)continue;'
-      + 'var r=im.getBoundingClientRect();if(!(r.width>80&&r.height>80))continue;'
-      + 'var s=im.getAttribute("src")||"";'
-      + 'if(s.indexOf("blob:")===0){'
-      + 'var l=document.querySelectorAll("[data-path-label]");'
-      + 'for(var j=l.length-1;j>=0;j--){var tt=(l[j].innerText||"").trim();'
-      + 'if(isImg(tt))return {path:tt,pane:P};}}'
-      + 'var m=s.match(/[?&]path=([^&]+)/);'
-      + 'if(m){try{return {path:decodeURIComponent(m[1]),pane:P};}catch(e){}}'
-      // ⚠️ 这里要 **3 个**右花括号：已开的块是 for(pi) / for(i) / 以及最外层的 try，
-      //    关掉这三个之后紧接的 catch 才是 try 的。
-      //    （本次为这个花括号数错了两次：errTabName 和多一个、这里和 closePane 各错一次；
-      //      **别靠肉眼数，抽出来 node --check，并用脚本打印每个 try 的配平位置**。）
-      + '}}}catch(e){}return null;}'
-      // 关掉"官方那个图片预览页签" —— 从页签内容容器拿到 tabN，再点它的关闭按钮。
-      // 这样只留本查看器一层（用户反馈：原来官方一层 + 我这一层，关掉我的官方还在）。
-      // 关掉官方那个"预览器不可用"的页签（office/pdf 接管后调用），避免"关了我的官方还在"
-      + 'function closeOfficialTab(){try{return closeErrTab();}catch(e){return false;}}'
-      + 'function closePane(pane){try{var n=pane,d=0;'
-      + 'while(n&&n!==document&&d<6){d++;'
-      + 'if(n.getAttribute){var id=n.getAttribute("data-dockkit-content");'
-      + 'if(id){var cb=document.querySelector("[data-dockkit-tab-close=\\""+id+"\\"]");'
-      + 'if(cb){cb.click();return true;}}}}'
-      // ⚠️ 这里只 **1 个**右花括号：上面 `if(cb){…}}}}` 已经把 while 也关掉了
-      //    （它是**有块**的 if，比无块的写法多开一个），所以只需 1 个关 try。
-      //    写 2 个会把 function 一起关掉，catch 就悬空了。
-      + 'n=n.parentElement;}catch(e){}return false;}'
-      // ★v1.1.21：只看**现场**页签/标签。用 candidates() 会把 lastPath/lastUsed 里的
-      //   历史图片也当成候选 → 点文本文件时反而弹出上次看过的图片（真机复现）。
-      + 'function imgCandidate(){var l=liveCandidates();'
-      + 'for(var i=0;i<l.length;i++){if(isImg(l[i]))return l[i];}return null;}'
-      + 'function dark(){try{var el=document.querySelector("[class*=sidebarCol]")||document.body;'
-      + 'var n=el,d=0,c=null;while(n&&n!==document.documentElement&&d<12){d++;'
-      + 'var x=getComputedStyle(n).backgroundColor;'
-      + 'if(x&&x!=="rgba(0, 0, 0, 0)"&&x!=="transparent"){c=x;break;}n=n.parentElement;}'
-      + 'var m=c&&c.match(/(\\d+),\\s*(\\d+),\\s*(\\d+)/);if(!m)return false;'
-      + 'return (0.299*(+m[1])+0.587*(+m[2])+0.114*(+m[3]))/255<0.5;}catch(e){return false;}}'
-      // ── Markdown 渲染（自写轻量实现，无外部依赖）──
-      + 'function mdEsc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}'
-      + 'function mdInline(s){'
-      + 's=mdEsc(s);'
-      + 's=s.replace(/`([^`]+)`/g,function(m,a){return "<code>"+a+"</code>";});'
-      + 's=s.replace(/!\\[([^\\]]*)\\]\\(([^)\\s]+)[^)]*\\)/g,function(m,alt,url){'
-      + 'if(/^https?:\\/\\//i.test(url))return "<img src=\\""+url+"\\" alt=\\""+alt+"\\">";'
-      + 'return "<span class=\\"md-img\\">[图片] "+alt+" ("+url+")</span>";});'
-      + 's=s.replace(/\\[([^\\]]*)\\]\\(([^)\\s]+)[^)]*\\)/g,function(m,txt,url){'
-      + 'return "<a href=\\""+url+"\\" title=\\""+url+"\\">"+txt+"</a>";});'
-      + 's=s.replace(/\\*\\*([^*]+)\\*\\*/g,"<strong>$1</strong>");'
-      + 's=s.replace(/__([^_]+)__/g,"<strong>$1</strong>");'
-      + 's=s.replace(/~~([^~]+)~~/g,"<del>$1</del>");'
-      + 's=s.replace(/(^|[^*])\\*([^*\\n]+)\\*/g,"$1<em>$2</em>");'
-      + 's=s.replace(/(^|[^_])_([^_\\n]+)_/g,"$1<em>$2</em>");'
-      + 'return s;}'
-      + 'function mdRow(l){return l.replace(/^\\s*\\|/,"").replace(/\\|\\s*$/,"").split("|").map(function(x){return x.trim();});}'
-      + 'function mdToHtml(src){'
-      + 'var lines=String(src).split("\\n"),out=[],i=0;'
-      + 'while(i<lines.length){var ln=lines[i];'
-      // 代码围栏
-      + 'var f=ln.match(/^\\s*(`{3,}|~{3,})\\s*([\\w+#-]*)\\s*$/);'
-      + 'if(f){var ch=f[1].charAt(0),lang=f[2]||"",buf=[];i++;'
-      + 'while(i<lines.length&&lines[i].indexOf(ch+ch+ch)<0){buf.push(lines[i]);i++;}'
-      + 'i++;'
-      + 'out.push("<pre class=\\"md-code\\" data-lang=\\""+mdEsc(lang)+"\\"><code>"+mdEsc(buf.join("\\n"))+"</code></pre>");continue;}'
-      // 标题
-      + 'var h=ln.match(/^(#{1,6})\\s+(.*)$/);'
-      + 'if(h){var lv=h[1].length;out.push("<h"+lv+">"+mdInline(h[2])+"</h"+lv+">");i++;continue;}'
-      // 分隔线
-      + 'if(/^\\s*([-*_])\\s*\\1\\s*\\1[-\\s*_]*$/.test(ln)){out.push("<hr>");i++;continue;}'
-      // 引用块
-      + 'if(/^\\s*>/.test(ln)){var qb=[];'
-      + 'while(i<lines.length&&/^\\s*>/.test(lines[i])){qb.push(lines[i].replace(/^\\s*>\\s?/,""));i++;}'
-      + 'out.push("<blockquote>"+mdToHtml(qb.join("\\n"))+"</blockquote>");continue;}'
-      // 表格
-      + 'if(ln.indexOf("|")>=0&&i+1<lines.length&&/^\\s*\\|?[\\s:|-]+\\|[\\s:|-]*$/.test(lines[i+1])&&lines[i+1].indexOf("-")>=0){'
-      + 'var hd=mdRow(ln);i+=2;var rows=[];'
-      + 'while(i<lines.length&&lines[i].indexOf("|")>=0&&lines[i].trim()!==""){rows.push(mdRow(lines[i]));i++;}'
-      + 'var t="<table><thead><tr>",c1;'
-      + 'for(c1=0;c1<hd.length;c1++)t+="<th>"+mdInline(hd[c1])+"</th>";'
-      + 't+="</tr></thead><tbody>";'
-      + 'for(var r1=0;r1<rows.length;r1++){t+="<tr>";'
-      + 'for(c1=0;c1<hd.length;c1++)t+="<td>"+mdInline(rows[r1][c1]||"")+"</td>";t+="</tr>";}'
-      + 'out.push(t+"</tbody></table>");continue;}'
-      // 列表
-      + 'if(/^\\s*([-*+]|\\d+[.)])\\s+/.test(ln)){'
-      + 'var ord=/^\\s*\\d+[.)]\\s+/.test(ln),its=[];'
-      + 'while(i<lines.length&&/^\\s*([-*+]|\\d+[.)])\\s+/.test(lines[i])){'
-      + 'its.push(lines[i].replace(/^\\s*([-*+]|\\d+[.)])\\s+/,""));i++;}'
-      + 'var lt=ord?"ol":"ul",ls="<"+lt+">";'
-      + 'for(var k1=0;k1<its.length;k1++)ls+="<li>"+mdInline(its[k1])+"</li>";'
-      + 'out.push(ls+"</"+lt+">");continue;}'
-      // 空行
-      + 'if(/^\\s*$/.test(ln)){i++;continue;}'
-      // 段落
-      + 'var pb=[];'
-      + 'while(i<lines.length&&!/^\\s*$/.test(lines[i])'
-      + '&&!/^\\s*(#{1,6}\\s|>|([-*+]|\\d+[.)])\\s)/.test(lines[i])'
-      + '&&!/^\\s*(`{3,}|~{3,})/.test(lines[i])){pb.push(lines[i]);i++;}'
-      // ★先逐行转义再拼 <br>。若写成 mdInline(pb.join("<br>"))，
-      //   mdInline 开头的转义会把刚拼的 <br> 也转义掉，页面上就会看到字面的 "<br>"（踩过）。
-      + 'out.push("<p>"+pb.map(mdInline).join("<br>")+"</p>");}'
-      + 'return out.join("\\n");}'
-      // 查看器内的样式（作用域限定在 #dsh-filefix 内）
-      + 'function css(dk){var bd=dk?"#2e2e34":"#e5e5e5",sub=dk?"#a6a6ae":"#6b6b6b",'
-      + 'cb=dk?"#1b1b1c":"#f6f7f9",lnk=dk?"#8fb6ff":"#1a4fb4",qt=dk?"#9aa0a6":"#6b6b6b";'
-      + 'return "#dsh-filefix .md{font-size:14px;line-height:1.75;word-break:break-word;}"'
-      + '+ "#dsh-filefix .md h1,#dsh-filefix .md h2,#dsh-filefix .md h3,#dsh-filefix .md h4{margin:18px 0 10px;line-height:1.35;font-weight:600;}"'
-      + '+ "#dsh-filefix .md h1{font-size:22px;border-bottom:1px solid "+bd+";padding-bottom:8px;}"'
-      + '+ "#dsh-filefix .md h2{font-size:19px;border-bottom:1px solid "+bd+";padding-bottom:6px;}"'
-      + '+ "#dsh-filefix .md h3{font-size:16px;}"'
-      + '+ "#dsh-filefix .md h4,#dsh-filefix .md h5,#dsh-filefix .md h6{font-size:14px;}"'
-      + '+ "#dsh-filefix .md p{margin:10px 0;}"'
-      + '+ "#dsh-filefix .md ul,#dsh-filefix .md ol{margin:10px 0;padding-left:24px;}"'
-      + '+ "#dsh-filefix .md li{margin:4px 0;}"'
-      + '+ "#dsh-filefix .md code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;'
-      + 'background:"+cb+";padding:1px 5px;border-radius:4px;}"'
-      + '+ "#dsh-filefix .md pre.md-code{background:"+cb+";border:1px solid "+bd+";border-radius:8px;'
-      + 'padding:10px 12px;overflow:auto;margin:12px 0;}"'
-      + '+ "#dsh-filefix .md pre.md-code code{background:none;padding:0;font-size:12.5px;line-height:1.55;}"'
-      + '+ "#dsh-filefix .md blockquote{margin:12px 0;padding:2px 0 2px 12px;border-left:3px solid "+bd+";color:"+qt+";}"'
-      + '+ "#dsh-filefix .md hr{border:none;border-top:1px solid "+bd+";margin:18px 0;}"'
-      + '+ "#dsh-filefix .md a{color:"+lnk+";text-decoration:none;border-bottom:1px solid "+lnk+";}"'
-      + '+ "#dsh-filefix .md table{border-collapse:collapse;margin:12px 0;font-size:13px;display:block;overflow-x:auto;}"'
-      + '+ "#dsh-filefix .md th,#dsh-filefix .md td{border:1px solid "+bd+";padding:6px 10px;text-align:left;}"'
-      + '+ "#dsh-filefix .md th{background:"+cb+";font-weight:600;}"'
-      + '+ "#dsh-filefix .md img{max-width:100%;border-radius:6px;}"'
-      + '+ "#dsh-filefix .md .md-img{color:"+sub+";font-size:12px;}";}'
-      // ── 关掉"显示着错误"的那个页签 ──
-      + 'function closeErrTab(){try{'
-      + 'var ers=document.querySelectorAll("[data-textpreview-state=loading]");'
-      + 'for(var i=0;i<ers.length;i++){var n=ers[i],d=0;'
-      + 'while(n&&n!==document&&d<24){d++;'
-      + 'if(n.getAttribute){var id=n.getAttribute("data-dockkit-content");'
-      + 'if(id){var cb=document.querySelector("[data-dockkit-tab-close=\\""+id+"\\"]");'
-      + 'if(cb){cb.click();return true;}}}'
-      + 'n=n.parentElement;}}}catch(e){}return false;}'
-      // 按文件名兜底：只在 dock 页签里找（别用 [aria-selected=true]，会认错目标）
-      + 'function closeDshTab(name){try{if(!name)return false;'
-      + 'var ts=document.querySelectorAll("[data-dockkit-tab]"),cand=null,i,t;'
-      + 'for(i=0;i<ts.length;i++){t=(ts[i].innerText||"").trim();if(t===name){cand=ts[i];break;}}'
-      + 'if(!cand){for(i=0;i<ts.length;i++){t=(ts[i].innerText||"").trim();'
-      + 'if(t&&(name.indexOf(t)>=0||t.indexOf(name)>=0)){cand=ts[i];break;}}}'
-      + 'if(!cand)return false;'
-      + 'var id=cand.getAttribute("data-dockkit-tab");'
-      + 'if(id){var cb=document.querySelector("[data-dockkit-tab-close=\\""+id+"\\"]");if(cb){cb.click();return true;}}'
-      + '}catch(e){}return false;}'
-      + 'function rd(path,offset,cb){var sc=getScope();'
-      + 'if(!sc){cb(null);return;}'
-      + 'var body=JSON.stringify({type:"client-request",rpcId:"ff-"+Date.now()+"-"+Math.random().toString(36).slice(2),'
-      + 'method:"workspaceFiles/read",payload:{args:{workspaceFileScopeId:sc,path:path,range:{offset:offset,limit:2000}}}});'
-      + 'fetch("/api/workspaceFiles/read",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"include",body:body})'
-      + '.then(function(r){return r.json();})'
-      + '.then(function(j){var v=j&&j.result&&j.result.value;cb(v||null);})'
-      + '.catch(function(e){cb(null);});}'
-      + 'function close(){var o=document.getElementById("dsh-filefix");'
-      + 'if(o&&o.parentNode)o.parentNode.removeChild(o);'
-      + 'if(shown){shown=false;try{window.dshShell.setFileFix(0);}catch(e){}}'
-      // 关闭查看器时把原版那个报错页签也一并收掉
-      + 'closeErrTab();if(lastUsed)closeDshTab(base(lastUsed));'
-      + 'setTimeout(function(){closeErrTab();if(lastUsed)closeDshTab(base(lastUsed));},350);}'
-      + 'window.__dshCloseFileFix=close;'
-      // ── 渲染 ──
-      + 'function render(v,path){'
-      + 'var old=document.getElementById("dsh-filefix");if(old&&old.parentNode)old.parentNode.removeChild(old);'
-      + 'var dk=dark();'
-      + 'var bg=dk?"#151517":"#ffffff",fg=dk?"#e6e6e9":"#1f1f1f",bd=dk?"#2e2e34":"#e5e5e5",'
-      + 'hb=dk?"#1b1b1c":"#f9fafb",sub=dk?"#a6a6ae":"#6b6b6b",bt=dk?"#26262b":"#f2f3f5";'
-      + 'var mono="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";'
-      + 'var raw=(v&&typeof v.text==="string")?v.text:"（读取失败）";'
-      + 'var name=base(path||"");'
-      // 默认：.md/.markdown 用 Markdown 渲染，其余纯文本
-      + 'var md=/[.](md|markdown|mdx)$/i.test(name);'
-      + 'var wrapped=true;'
-      + 'var st=document.createElement("style");st.textContent=css(dk);'
-      + 'var w=document.createElement("div");w.id="dsh-filefix";'
-      + 'w.style.cssText="position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483000;background:"+bg+";color:"+fg+";display:flex;flex-direction:column;";'
-      + 'w.appendChild(st);'
-      + 'var bar=document.createElement("div");'
-      + 'bar.style.cssText="display:flex;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid "+bd+";background:"+hb+";flex:0 0 auto;";'
-      + 'var pth=document.createElement("div");pth.textContent=(v&&v.absolutePath)||path||"";'
-      + 'pth.style.cssText="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:"+sub+";font-family:"+mono+";";'
-      + 'function mkbtn(label,on){var b=document.createElement("button");b.textContent=label;'
-      + 'b.style.cssText="border:1px solid "+bd+";background:"+bt+";color:"+fg+";border-radius:7px;padding:5px 11px;font-size:12.5px;white-space:nowrap;";'
-      + 'b.onclick=on;return b;}'
-      + 'var body=document.createElement("div");'
-      + 'body.style.cssText="flex:1;overflow:auto;";'
-      + 'var pre=document.createElement("pre");'
-      + 'pre.style.cssText="margin:0;padding:12px 14px;white-space:pre-wrap;word-break:break-word;font-family:"+mono+";font-size:12.5px;line-height:1.65;";'
-      + 'body.appendChild(pre);'
-      // 按模式刷新正文（Markdown 用 .md 容器另起一个 div）
-      + 'var mdBox=null;'
-      + 'function paint(){'
-      + 'if(md){'
-      + 'if(!mdBox){mdBox=document.createElement("div");mdBox.className="md";'
-      + 'mdBox.style.cssText="padding:12px 14px;";body.appendChild(mdBox);}'
-      + 'pre.style.display="none";mdBox.style.display="block";'
-      + 'mdBox.innerHTML=mdToHtml(raw);'
-      + '}else{'
-      + 'if(mdBox)mdBox.style.display="none";'
-      + 'pre.style.display="block";pre.textContent=raw;}'
-      + 'syncView();}'
-      + 'var wrapBtn=mkbtn("",function(){wrapped=!wrapped;'
-      + 'pre.style.whiteSpace=wrapped?"pre-wrap":"pre";pre.style.wordBreak=wrapped?"break-word":"normal";'
-      + 'pre.style.overflowX=wrapped?"hidden":"auto";syncView();});'
-      + 'var viewBtn=mkbtn("",function(){md=!md;paint();});'
-      + 'var reBtn=mkbtn("重新读取",function(){raw="读取中…";paint();'
-      + 'rd(path,1,function(v2){if(!v2){raw="（读取失败）";paint();return;}'
-      + 'raw=typeof v2.text==="string"?v2.text:"（读取失败）";'
-      + 'pth.textContent=v2.absolutePath||path;paint();});});'
-      + 'var clBtn=mkbtn("关闭",close);'
-      // 按钮状态用文字表达（只靠颜色深浅用户看不出 —— 踩过）
-      + 'function syncView(){'
-      + 'viewBtn.textContent=md?"Markdown":"纯文本";'
-      + 'viewBtn.style.background=md?(dk?"#182740":"#eaf1ff"):bt;'
-      + 'viewBtn.style.borderColor=md?(dk?"#2b4a7a":"#b9cdf0"):bd;'
-      + 'viewBtn.style.color=md?(dk?"#8fb6ff":"#1a4fb4"):sub;'
-      + 'wrapBtn.style.display=md?"none":"";'
-      + 'wrapBtn.textContent=wrapped?"自动换行":"取消换行";'
-      + 'wrapBtn.style.background=wrapped?(dk?"#182740":"#eaf1ff"):bt;'
-      + 'wrapBtn.style.borderColor=wrapped?(dk?"#2b4a7a":"#b9cdf0"):bd;'
-      + 'wrapBtn.style.color=wrapped?(dk?"#8fb6ff":"#1a4fb4"):sub;}'
-      + 'bar.appendChild(pth);bar.appendChild(viewBtn);bar.appendChild(wrapBtn);bar.appendChild(reBtn);bar.appendChild(clBtn);'
-      + 'w.appendChild(bar);w.appendChild(body);'
-      + 'paint();'
-      // 加载更多：按原始文本追加后重新渲染
-      + 'if(v&&v.eof===false){var ft=document.createElement("div");'
-      + 'ft.style.cssText="flex:0 0 auto;padding:9px;text-align:center;border-top:1px solid "+bd+";background:"+hb+";";'
-      + 'var mb=mkbtn("加载更多",function(){mb.disabled=true;mb.textContent="加载中…";'
-      + 'var off=(v.offset||1)+(v.lines||0);'
-      + 'rd(path,off,function(v2){mb.disabled=false;mb.textContent="加载更多";'
-      + 'if(!v2||typeof v2.text!=="string")return;raw=raw+v2.text;'
-      + 'v.offset=v2.offset;v.lines=v2.lines;v.eof=v2.eof;paint();});});'
-      + 'ft.appendChild(mb);w.appendChild(ft);}'
-      // 链接不跳转（否则 WebView 会离开 DSH 页面）
-      + 'w.addEventListener("click",function(e){var n=e.target;'
-      + 'while(n&&n!==w){if(n.tagName==="A"){e.preventDefault();return;}n=n.parentElement;}},true);'
-      // 侧滑关闭：只认从左边缘起滑
-      + 'var sx=null,sy=null;'
-      + 'w.addEventListener("touchstart",function(e){var t=e.touches[0];sx=t.clientX;sy=t.clientY;},{passive:true});'
-      + 'w.addEventListener("touchend",function(e){if(sx===null)return;var t=e.changedTouches[0];'
-      + 'var dx=t.clientX-sx,dy=t.clientY-sy;var fromEdge=(sx<56);sx=null;'
-      + 'if(fromEdge&&dx>70&&Math.abs(dy)<70){close();}},{passive:true});'
-      + 'document.body.appendChild(w);'
-      + 'if(!shown){shown=true;try{window.dshShell.setFileFix(1);}catch(e){}}}'
-      // 候选路径：全部收集（去重）
-      + 'function candidates(){var out=[],seen={};'
-      + 'function push(p){if(!p)return;p=String(p).trim();if(!p||seen[p])return;seen[p]=1;out.push(p);}'
-      + 'try{var els=document.querySelectorAll("[data-path-label]");'
-      + 'for(var i=0;i<els.length;i++){var t=(els[i].innerText||"").trim();'
-      + 'if(t&&(t.indexOf("/")>=0||t.indexOf("\\\\")>=0))push(t);}}catch(e){}'
-      + 'try{var us=document.querySelectorAll("[data-textpreview-url]");'
-      + 'for(i=0;i<us.length;i++){var u=us[i].getAttribute("data-textpreview-url")||"";'
-      + 'var m=u.match(/\\/session\\/[^\\/]+\\/(.+)$/);'
-      + 'if(m){try{push(decodeURIComponent(m[1]));}catch(e2){}}}}catch(e){}'
-      // ★v1.1.21：先放**当前页签**（用户刚点的那个文件），历史记录 lastPath 挪到最后兜底。
-      //   原来 lastPath 排在页签标题**前面**，用户点开新文件时会先拿上一次的文件去读 ——
-      //   读成功就把新文件顶掉（真机复现：点 A 显示 B）。
-      + 'try{var ts=document.querySelectorAll("[data-dockkit-tab]");'
-      + 'for(i=0;i<ts.length;i++){var nm=(ts[i].innerText||"").trim();'
-      + 'if(nm&&nm.indexOf(".")>0&&nm.length<80)push(nm);}}catch(e){}'
-      + 'push(lastPath);'
-      + 'return out;}'
-      // 逐个试读，取第一个成功的
-      + 'function tryAll(list,idx,cb){'
-      + 'if(!list||idx>=list.length){cb(null,null);return;}'
-      + 'rd(list[idx],1,function(v){'
-      + 'if(v&&typeof v.text==="string"){cb(v,list[idx]);}'
-      + 'else{tryAll(list,idx+1,cb);}});}'
-      // 全失败：把"看到了什么"显示出来，便于截图定位
-      + 'function showDiag(list){var lines=[];'
-      + 'lines.push("无法确定要读哪个文件。请把本页截图发给 AI。");lines.push("");'
-      + 'lines.push("会话标识 scope = "+(getScope()||"（空）"));'
-      + 'lines.push("尝试过的候选路径（"+list.length+" 个）：");'
-      + 'for(var i=0;i<list.length;i++)lines.push("  "+i+". "+list[i]);'
-      + 'try{var els=document.querySelectorAll("[data-path-label]");'
-      + 'lines.push("");lines.push("[data-path-label] 共 "+els.length+" 个：");'
-      + 'for(i=0;i<els.length;i++)lines.push("  · "+(els[i].innerText||"").trim());}catch(e){}'
-      + 'try{var ts=document.querySelectorAll("[data-dockkit-tab]");'
-      + 'lines.push("");lines.push("页签："+Array.prototype.map.call(ts,function(t){return (t.innerText||"").trim();}).join(" | "));}catch(e){}'
-      + 'render({text:lines.join("\\n"),absolutePath:"诊断"},null);}'
-      + 'function show(path,preset){'
-      // 图片：直接走图片查看器（不调 read —— 二进制读不出文本）
-      + 'var ip=(path&&isImg(path))?path:imgCandidate();'
-      + 'if(ip){lastUsed=ip;renderImage(ip);'
-      + 'closeErrTab();closeDshTab(base(ip));'
-      + 'setTimeout(function(){closeErrTab();closeDshTab(base(ip));},350);return;}'
-      + 'var done=function(v,used){if(v){lastUsed=used||path;render(v,lastUsed);'
-      + 'closeErrTab();closeDshTab(base(lastUsed));'
-      + 'setTimeout(function(){closeErrTab();closeDshTab(base(lastUsed));},350);}'
-      + 'else{showDiag(candidates());}};'
-      + 'if(preset&&prefetch){var pv=prefetch;prefetch=null;done(pv,path);return;}'
-      + 'if(path){done(null,path);rd(path,1,function(v){done(v,path);});return;}'
-      + 'var list=candidates();'
-      + 'if(!list.length){showDiag(list);return;}'
-      + 'tryAll(list,0,done);}'
-      // 取"正在显示错误的那个页签"的标题 —— 即出错的文件名。
-      // 用于判断类型：从错误元素往上找 data-dockkit-content 拿页签 id，再读该页签标题。
-      + 'function errTabName(){try{'
-      + 'var ers=document.querySelectorAll("[data-textpreview-state=loading]");'
-      + 'for(var i=0;i<ers.length;i++){var r=ers[i].getBoundingClientRect();'
-      + 'if(!(r.width>0&&r.height>0))continue;'
-      + 'if((ers[i].innerText||"").indexOf("不可用")<0)continue;'
-      + 'var n=ers[i],d=0;'
-      + 'while(n&&n!==document&&d<24){d++;'
-      + 'if(n.getAttribute){var id=n.getAttribute("data-dockkit-content");'
-      + 'if(id){var tb=document.querySelector("[data-dockkit-tab=\\""+id+"\\"]");'
-      + 'if(tb)return (tb.innerText||"").trim();}}}'
-      // ⚠️ 这里结束 try 只要 2 个右花括号：上面 `if(tb)return …` **没有花括号**，
-      //    所以 `}}}` 已经把 while/if(id)/if(getAttribute) 都关了，
-      //    再多一个就会把 try 也关掉、让 catch 悬空（整段脚本解析失败 → 查看器全废）。
-      //    踩过：编译期发现不了（ArkTS 不校验注入的 JS 字符串），
-      //    靠"抽出真代码 + node --check"才查出来。
-      + 'n=n.parentElement;}}catch(e){}return "";}'
-      + 'function findErr(){try{var ds=document.querySelectorAll("[data-textpreview-state=loading]");'
-      + 'for(var i=0;i<ds.length;i++){var r=ds[i].getBoundingClientRect();'
-      + 'if(r.width>0&&r.height>0&&(ds[i].innerText||"").indexOf("不可用")>=0)return true;}}catch(e){}return false;}'
-      + 'function watchFast(){if(timer)clearInterval(timer);var n=0;'
-      + 'timer=setInterval(function(){n++;'
-      + 'if(findErr()&&lastPath&&!shown&&!isOtherBin(base(lastPath))){clearInterval(timer);timer=null;show(lastPath,true);return;}'
-      + 'if(n>25||document.querySelector("[data-textpreview-state=text]")){clearInterval(timer);timer=null;}},100);}'
-      + 'document.addEventListener("click",function(e){try{var n=e.target;while(n&&n!==document){'
-      + 'if(n.getAttribute&&n.getAttribute("data-files-entry")==="file"&&n.getAttribute("data-files-path")){'
-      + 'lastPath=n.getAttribute("data-files-path");'
-      // ★v1.1.20：点击这一刻是**唯一**能拿到绝对路径的时机（约 300ms 后文件树就被卸载），
-      //   所以立刻记进内存表 seenAbs，供之后 absOf 反查。
-      + 'try{seenAbs[base(lastPath)]=lastPath;}catch(x2){}'
-      + 'prefetch=null;'
-      + 'rd(lastPath,1,function(v){prefetch=v;});'
-      + 'watchFast();break;}n=n.parentElement;}}catch(x){}},true);'
-      // ★v1.1.22：再挂一个"记录文件提及完整路径"的捕获监听。
-      //   点击 DSH 的文件提及按钮（工具行 button.fileLink / @提及 data-ref-chip）时，
-      //   按钮上还留着完整路径（如 dsh-shell\shots\t9.jpeg）；等预览页签建好就只剩文件名了。
-      //   记下来后，renderImage/renderOpenWith 用 relOf() 换回完整路径，
-      //   absOf 的"根目录拼接"或 rbMeta 的 readBytes 才能算出正确的绝对路径。
-      + 'document.addEventListener("click",function(e){try{var n=e.target;while(n&&n!==document){'
-      + 'if(n.tagName==="BUTTON"){var t=(n.textContent||"").trim();'
-      + 'var ti=n.getAttribute?n.getAttribute("title"):null;'
-      + 'var c=(ti&&ti.indexOf("/")<0&&ti.indexOf("\\\\")>=0)?ti:t;'
-      + 'if(c&&c.length<300&&(c.indexOf("/")>=0||c.indexOf("\\\\")>=0)&&/\\.[A-Za-z0-9]{1,6}$/.test(c)){lastRel=c;break;}}'
-      + 'n=n.parentElement;}}catch(x){}},true);'
-      // 若"最近点过的文件"与当前要渲染的是同一个（同名），就用它换回完整路径；否则原样返回
-      + 'function relOf(p){try{if(p&&lastRel&&base(lastRel)===base(String(p)))return lastRel;}catch(e){}return p;}'
-      // ★兜底总闸：任何入口触发的错误都接管
-      // 接"上下文图片被点击"的通知，**立刻**渲染（文档期脚本拦的，官方不会打开）
-      + 'function wantImg(p){try{if(!p||!isImg(p))return;'
-      + 'if(p===imgDone)return;imgDone=p;lastUsed=p;renderImage(p);}catch(e){}}'
-      + 'try{window.addEventListener("dsh-img-want",function(e){wantImg(e&&e.detail);});}catch(e){}'
-      + 'setInterval(function(){try{'
-      + 'if(shown)return;'
-      // ★图片主动接管：官方图片查看器不能放大，所以图片一律由本查看器渲染（带缩放）。
-      //   注意用 imgDone 去重，否则用户关掉浮层后会立刻又被弹出来。
-      // office/pdf：先判类型（不看报错态）→ 占位页 + 交系统应用
-      + 'var dch=typeOf();'
-      + 'if(dch&&!isImg(dch)){var dk2=base(dch);'
-      + 'if(dk2!==docDone){docDone=dk2;lastUsed=dch;renderOpenWith(dch);closeOfficialTab();'
-      + 'setTimeout(closeOfficialTab,350);}return;}'
-      // 兜底：文档期拦下的路径（事件可能因时序没接住）
-      + 'if(window.__dshImgWant){var _w=window.__dshImgWant;window.__dshImgWant=null;wantImg(_w);return;}'
-      + 'var ir=activeImagePath();'
-      + 'if(ir&&ir.path){'
-      + 'if(ir.path!==imgDone){imgDone=ir.path;lastUsed=ir.path;renderImage(ir.path);'
-      // 接管后**关掉官方那个预览页签**：只留一层，避免"关掉我的官方还在"
-      + 'closePane(ir.pane);setTimeout(function(){closePane(ir.pane);},350);}'
-      + 'return;}'
-      + 'imgDone="";'
-      + 'if(!findErr()){errSig="";return;}'
-      // 图片之外的二进制（pdf/zip/视频…）：**完全不接管**，交给官方查看器。
-      + 'if(isOtherBin(errTabName())){errSig="__bin__";return;}'
-      + 'var list=candidates();var sig=list.join("|");'
-      + 'if(!list.length){if(errSig!=="__none__"){errSig="__none__";showDiag(list);}return;}'
-      + 'if(sig===errSig)return;'
-      + 'errSig=sig;show(null,false);'
-      + '}catch(e){}},400);'
-      + '})()');
   }
 
   injectAll(): void {
-    // 自建文件查看器：始终启用（这是"文件打不开"的兜底，不受诊断开关影响）
-   this.injectFileFix();
     if (!this.injectEnabled) {
       return;
     }
@@ -2353,7 +1435,7 @@ struct Index {
     //    避免多个 setInterval 同时做全 DOM 查询把手机主线程拖死。
 
     // ② 在 DSH 设置弹窗里、Agent 预设右侧插入「站点」选项卡
-    this.js('(function(){if(window.__dshSites){return;}window.__dshSites=1;setInterval(function(){try{var d=document.querySelector("[role=dialog]");if(!d){return;}if(d.querySelector("[data-dsh-sites]")||d.querySelector("[data-dsh-ow]")){return;}var bs=d.querySelectorAll("button,[role=tab]");var a=null;for(var i=0;i<bs.length;i++){var x=(bs[i].textContent||"").trim();if(x.indexOf("Agent")===0){a=bs[i];break;}}if(!a||!a.parentElement){return;}var b=document.createElement("button");b.type="button";b.setAttribute("data-dsh-sites","1");b.textContent="\u7ad9\u70b9";b.className=a.className;b.style.marginLeft="4px";b.onclick=function(e){e.stopPropagation();window.dshShell.openSites();};a.parentElement.insertBefore(b,a.nextSibling);var b2=document.createElement("button");b2.type="button";b2.setAttribute("data-dsh-ow","1");b2.textContent="\u6253\u5f00\u65b9\u5f0f";b2.className=a.className;b2.style.marginLeft="4px";b2.onclick=function(e){e.stopPropagation();window.dshShell.openWithPanel();};b.parentElement.insertBefore(b2,b);}catch(e){}},1200);})()');
+    this.js('(function(){if(window.__dshSites){return;}window.__dshSites=1;setInterval(function(){try{var d=document.querySelector("[role=dialog]");if(!d){return;}if(d.querySelector("[data-dsh-sites]")){return;}var bs=d.querySelectorAll("button,[role=tab]");var a=null;for(var i=0;i<bs.length;i++){var x=(bs[i].textContent||"").trim();if(x.indexOf("Agent")===0){a=bs[i];break;}}if(!a||!a.parentElement){return;}var b=document.createElement("button");b.type="button";b.setAttribute("data-dsh-sites","1");b.textContent="\u7ad9\u70b9";b.className=a.className;b.style.marginLeft="4px";b.onclick=function(e){e.stopPropagation();window.dshShell.openSites();};a.parentElement.insertBefore(b,a.nextSibling);}catch(e){}},1200);})()');
     // ③ 自动登录：按当前站点的账号密码填表并提交
     this.js('(function(){if(window.__dshLogin){return;}window.__dshLogin=1;function sv(el,v){try{var d=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"value");if(d&&d.set){d.set.call(el,v);}else{el.value=v;}el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));}catch(e){}}function go(){try{var c=JSON.parse(window.dshShell.getCurrent()||"{}");var g=JSON.parse(window.dshShell.getGroups()||"[]");var a=(g[c.g]&&g[c.g].items)?g[c.g].items[c.i]:null;if(!a||!a.user||!a.pass){return;}var p=document.querySelector("input[type=password]");if(!p){return;}var sc=p.form||document;var ins=sc.querySelectorAll("input");var u=null;for(var i=0;i<ins.length;i++){var t=(ins[i].type||"text").toLowerCase();if(t==="text"||t==="email"||t==="tel"){u=ins[i];break;}}if(u&&!u.value){sv(u,a.user);}if(!p.value){sv(p,a.pass);}var b=sc.querySelector("button[type=submit],input[type=submit]");if(b){b.click();}else if(p.form){p.form.requestSubmit();}}catch(e){}}setTimeout(go,1500);setTimeout(go,3500);})()');
     // ④ 自动点掉首次引导弹窗（"继续"/"我知道了"/"开始使用"）
@@ -2501,22 +1583,6 @@ struct Index {
       log: (m: string): void => {
         this.addLog(m);
       },
-      // 下载并用系统应用打开（office/pdf）。json = {url, name, mime}
-      openWithPanel: (): void => {
-        this.showOpenWithPanel();
-      },
-      openFileBegin: (json: string): void => {
-        this.openFileBegin(json);
-      },
-      openFileChunk: (b64: string): void => {
-        this.openFileChunk(b64);
-      },
-      openFileEnd: (mime: string): void => {
-        this.openFileEnd(mime);
-      },
-      getThreshold: (): string => {
-        return String(this.getThreshold());
-      },
       openSites: (): void => {
         this.backToPicker();
       },
@@ -2525,10 +1591,6 @@ struct Index {
       },
       setOverlay: (v: number): void => {
         this.webOverlay = (v === 1);
-      },
-      // 自建文件查看器上报开合状态（返回键/侧滑据此先关它）
-      setFileFix: (v: number): void => {
-        this.fileFixOpen = (v === 1);
       },
       // 网页只上报"当前是不是深色"（由侧栏底色亮度算出）。
       // 不再上报具体配色，也不再上报侧栏宽度 —— 状态栏已改成一条纯色条。
@@ -2589,16 +1651,7 @@ struct Index {
       //   ③ 都没有 → 两段式退出 App（第一次提示"再按一次退出"）
       // 这两个状态由注入脚本按「元素是否在视口内 + innerWidth」上报
       // （只看元素是否存在会永远为真，见 ⑦ 的注释）。
-      // ⓪ 自建文件查看器开着 → 最先关它
-      //    用户要求：侧滑/返回键能关掉查看器。开合状态由查看器脚本经 setFileFix 上报。
-      if (this.fileFixOpen) {
-        try {
-          this.controller.runJavaScript('window.__dshCloseFileFix && window.__dshCloseFileFix()');
-        } catch (e) {
-        }
-        this.fileFixOpen = false;
-        return true;
-      }
+      // ⓪ 自建文件查看器已删除（v1.1.24），返回键不再需要这一级。
       if (this.dialogOpen) {
         try {
           this.controller.runJavaScript('window.__dshCloseDialog && window.__dshCloseDialog()');
@@ -3709,8 +2762,6 @@ struct Index {
         .domStorageAccess(true)
         // 回车=换行（必须在文档开始注册，才能抢在 DSH 的处理器之前）
         .javaScriptOnDocumentStart([
-          // 上下文图片：点击就拦（官方不打开）
-          { script: CONTEXT_IMG_JS, scriptRules: ['*'] },
           // 回车=换行（必须在文档开始注册，才能抢在 DSH 的处理器之前）
           { script: ENTER_AS_NEWLINE_JS, scriptRules: ['*'] }
         ])
@@ -3732,12 +2783,23 @@ struct Index {
         .imageAccess(true)
         .fileAccess(true)
         .mediaPlayGestureAccess(true)
+        // ── 麦克风授权（v1.1.24 新增）──────────────────────────────
+        // 背景：DSH 网页的语音输入走 getUserMedia 采集麦克风。ArkWeb 不会自动放行，
+        //   必须在这里显式 grant，否则网页侧拿到的永远是"被拒绝"，语音按钮点了没反应。
+        // 成立需要三件事同时满足（缺一不可）：
+        //   ① module.json5 声明 ohos.permission.MICROPHONE（否则系统不允许采集）
+        //   ② 运行时动态申请该权限并由用户点"允许"（见 ensureMicPermission）
+        //   ③ 本回调对 AUDIO_CAPTURE 调 grant()（否则网页拿不到流）
+        // ★只放行音频：摄像头/传感器一律 deny，避免网页意外申请相机权限时的弹窗困扰。
+        .onPermissionRequest((event: OnPermissionRequestEvent) => {
+          this.handleWebPermission(event);
+        })
         .mixedMode(MixedMode.All)
         .zoomAccess(false)
         .javaScriptProxy({
           object: this.buildBridge(),
           name: 'dshShell',
-          methodList: ['getGroups', 'getCurrent', 'saveGroups', 'switchTo', 'getSafeTop', 'getSafeBottom', 'log', 'openSites', 'setOverlay', 'setFileFix', 'openFileBegin', 'openFileChunk', 'openFileEnd', 'getThreshold', 'openWithPanel', 'setDark', 'setDialog', 'getCurLabel', 'openSwitcher', 'dbg'],
+          methodList: ['getGroups', 'getCurrent', 'saveGroups', 'switchTo', 'getSafeTop', 'getSafeBottom', 'log', 'openSites', 'setOverlay', 'setDark', 'setDialog', 'getCurLabel', 'openSwitcher', 'dbg'],
           controller: this.controller
         })
         .onHttpAuthRequest((event: OnHttpAuthRequestEvent) => {
@@ -3960,61 +3022,3 @@ struct Index {
   }
 }
 
-// ── 大文件提醒阈值输入弹窗 ────────────────────────────────────────
-// 为什么用 CustomDialog 而不是 promptAction：promptAction 只能给固定按钮，
-// 而用户要求阈值**想输多少就输多少**，必须能自由输入 → 需要 TextInput。
-@CustomDialog
-struct ThresholdDialog {
-  controller: CustomDialogController;
-  cur: number = 200;
-  onSave: (v: number) => void = () => {
-  };
-  @State text: string = '200';
-
-  aboutToAppear(): void {
-    // 开启 ArkWeb 网页调试：配合 hdc fport tcp:9222 tcp:9222 + 电脑浏览器 edge://inspect，
-    // 可以直接看手机上 WebView 的真实 DOM，排查注入类问题时比反复改代码装包快得多。
-    // 只影响调试能力，不影响正常功能。
-    try {
-      webview.WebviewController.setWebDebuggingAccess(true);
-    } catch (e) {
-    }
-    this.text = String(this.cur);
-  }
-
-  build() {
-    Column({ space: 14 }) {
-      Text('大文件提醒阈值').fontSize(17).fontWeight(FontWeight.Bold)
-      Text('下载超过这个大小（MB）的文件前会先问一声；填 0 表示不提醒。')
-        .fontSize(12.5).fontColor('#8a8a8a').lineHeight(19)
-      TextInput({ text: this.text })
-        .type(InputType.Number)
-        .height(44)
-        .onChange((v: string) => {
-          this.text = v;
-        })
-      Row({ space: 12 }) {
-        Button('取消')
-          .layoutWeight(1)
-          .backgroundColor('#00000000')
-          .fontColor('#8a8a8a')
-          .onClick(() => {
-            this.controller.close();
-          })
-        Button('保存')
-          .layoutWeight(1)
-          .onClick(() => {
-            let n = Number.parseInt(this.text, 10);
-            if (Number.isNaN(n) || n < 0) {
-              n = 0;
-            }
-            this.onSave(n);
-            this.controller.close();
-          })
-      }.width('100%')
-    }
-    .padding(22)
-    .backgroundColor(Color.White)
-    .borderRadius(16)
-  }
-}

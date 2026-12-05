@@ -18,6 +18,23 @@
       },
       {
         "name": "ohos.permission.GET_NETWORK_INFO"
+      },
+      // ── 语音输入（v1.1.24 新增）──────────────────────────────
+      // 背景：手机版 DSH 的语音输入用网页的 getUserMedia 采集麦克风，
+      //   而 ArkWeb 必须收到 onPermissionRequest 的 grant 才会放行；
+      //   应用侧还必须先声明这个权限，否则用户点麦克风只会静默失败。
+      // 成立需要三件事同时满足（缺一不可）：
+      //   ① 本处声明 ohos.permission.MICROPHONE（user_grant / normal 级）
+      //   ② 运行时动态申请并由用户点"允许"（见 Index.ets 的 ensureMicPermission）
+      //   ③ Web 的 onPermissionRequest 对 AUDIO_CAPTURE 调 grant()
+      // ★user_grant 权限必须有 reason + usedScene，否则编译期就报错。
+      {
+        "name": "ohos.permission.MICROPHONE",
+        "reason": "$string:reason_microphone",
+        "usedScene": {
+          "abilities": ["EntryAbility"],
+          "when": "inuse"
+        }
       }
     ],
     "abilities": [

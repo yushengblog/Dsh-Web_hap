@@ -11,6 +11,10 @@
     {
       "name": "EntryAbility_label",
       "value": "Dsh"
+    },
+    {
+      "name": "reason_microphone",
+      "value": "使用语音输入与 DeepSeek 对话"
     }
   ]
 }
