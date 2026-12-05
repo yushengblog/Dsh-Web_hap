@@ -31,7 +31,7 @@ const INJECT_ENABLED: boolean = true;
 const AUTO_DISMISS_KEYBOARD: boolean = false;
 
 const EMPTY_URL: string = 'about:blank';
-const BUILD_TAG: string = '构建 v1.1.24'
+const BUILD_TAG: string = '构建 v1.1.25'
 
 // ── WebDAV 站点备份 ────────────────────────────────────────────────
 // 备份目录固定为 <WebDAV 根>/DSH/Dsh_zhandian（首次备份时自动 MKCOL 创建）。
@@ -1434,8 +1434,33 @@ struct Index {
     // ① 已合并进 ⑦（下面）：侧栏宽度/配色、浮层状态统一由一个轮询负责，
     //    避免多个 setInterval 同时做全 DOM 查询把手机主线程拖死。
 
-    // ② 在 DSH 设置弹窗里、Agent 预设右侧插入「站点」选项卡
-    this.js('(function(){if(window.__dshSites){return;}window.__dshSites=1;setInterval(function(){try{var d=document.querySelector("[role=dialog]");if(!d){return;}if(d.querySelector("[data-dsh-sites]")){return;}var bs=d.querySelectorAll("button,[role=tab]");var a=null;for(var i=0;i<bs.length;i++){var x=(bs[i].textContent||"").trim();if(x.indexOf("Agent")===0){a=bs[i];break;}}if(!a||!a.parentElement){return;}var b=document.createElement("button");b.type="button";b.setAttribute("data-dsh-sites","1");b.textContent="\u7ad9\u70b9";b.className=a.className;b.style.marginLeft="4px";b.onclick=function(e){e.stopPropagation();window.dshShell.openSites();};a.parentElement.insertBefore(b,a.nextSibling);}catch(e){}},1200);})()');
+    // ② 在 DSH 设置弹窗的选项卡条里插入「站点」入口
+    //    ⚠️ 两个坑（都在 v1.1.24 真机踩到）：
+    //    坑1 必须插到**选项卡条最前面**，不能挂在某个官方 tab 后面：
+    //      官方把设置栏改成 flex/nowrap/overflow-x:auto 的**横向滚动单行条**，
+    //      手机窄屏下内容宽 1335px 而可视宽只有 632px。原先挂在「Agent 预设」后面，
+    //      官方又新增了 IM机器人/状态文案/WorkBuddy/技能市场/侧边卡片 五个 tab，
+    //      把「站点」推到偏移 607px（几乎贴右边缘）→ 手机上必须横向滑动才可能看到，
+    //      用户直接认为"菜单项没了"。
+    //    坑2 **不能用 document.querySelector("[role=dialog]") 找容器**：
+    //      页面上同时有多个 [role=dialog]，第一个是**侧边栏**（宽 280、x=-280，在屏幕外），
+    //      querySelector 只返回它 → 按钮被插到侧边栏的「新会话」前面，设置里永远看不到。
+    //      ✅ 改为：先用「Agent 预设」文本定位到**设置弹窗**，再在它的父容器里插到第一个。
+    //    · 用「Agent 预设」只作为"这是设置面板"的识别锚点，插入位置取容器首个子元素
+    //    · 官方随时会加 tab / 改名，所以不写死索引，也不依赖 tab 总数
+    this.js('(function(){if(window.__dshSites){return;}window.__dshSites=1;setInterval(function(){try{'
+      + 'if(document.querySelector("[data-dsh-sites]")){return;}'
+      + 'var anchor=null;var ds=document.querySelectorAll("[role=dialog],[aria-modal=true]");'
+      + 'for(var j=0;j<ds.length;j++){var bs=ds[j].querySelectorAll("button,[role=tab]");'
+      + 'for(var i=0;i<bs.length;i++){var x=(bs[i].textContent||"").trim();'
+      + 'if(x.indexOf("Agent")===0){anchor=bs[i];break;}}if(anchor){break;}}'
+      + 'if(!anchor||!anchor.parentElement){return;}'
+      + 'var p=anchor.parentElement;if(!p||!p.children||p.children.length<2){return;}'
+      + 'var b=document.createElement("button");b.type="button";b.setAttribute("data-dsh-sites","1");b.textContent="\u7ad9\u70b9";'
+      + 'b.className=anchor.className;b.style.marginLeft="0px";'
+      + 'b.onclick=function(e){e.stopPropagation();window.dshShell.openSites();};'
+      + 'p.insertBefore(b,p.children[0]);'
+      + '}catch(e){}},1200);})()');
     // ③ 自动登录：按当前站点的账号密码填表并提交
     this.js('(function(){if(window.__dshLogin){return;}window.__dshLogin=1;function sv(el,v){try{var d=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"value");if(d&&d.set){d.set.call(el,v);}else{el.value=v;}el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));}catch(e){}}function go(){try{var c=JSON.parse(window.dshShell.getCurrent()||"{}");var g=JSON.parse(window.dshShell.getGroups()||"[]");var a=(g[c.g]&&g[c.g].items)?g[c.g].items[c.i]:null;if(!a||!a.user||!a.pass){return;}var p=document.querySelector("input[type=password]");if(!p){return;}var sc=p.form||document;var ins=sc.querySelectorAll("input");var u=null;for(var i=0;i<ins.length;i++){var t=(ins[i].type||"text").toLowerCase();if(t==="text"||t==="email"||t==="tel"){u=ins[i];break;}}if(u&&!u.value){sv(u,a.user);}if(!p.value){sv(p,a.pass);}var b=sc.querySelector("button[type=submit],input[type=submit]");if(b){b.click();}else if(p.form){p.form.requestSubmit();}}catch(e){}}setTimeout(go,1500);setTimeout(go,3500);})()');
     // ④ 自动点掉首次引导弹窗（"继续"/"我知道了"/"开始使用"）
